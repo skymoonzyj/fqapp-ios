@@ -524,6 +524,18 @@ void main() {
       '${platform.name} video awake vote follows play, buffering, pause, end and disposal',
       (tester, player) async {
         debugDefaultTargetPlatformOverride = platform;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        const audioSession = MethodChannel('fqapp/audio_session');
+        const audioEvents = MethodChannel('fqapp/audio_session/events');
+        if (platform == TargetPlatform.iOS) {
+          messenger.setMockMethodCallHandler(audioSession, (_) async => null);
+          messenger.setMockMethodCallHandler(audioEvents, (_) async => null);
+          addTearDown(() {
+            messenger.setMockMethodCallHandler(audioSession, null);
+            messenger.setMockMethodCallHandler(audioEvents, null);
+          });
+        }
         List<bool> votes() => calls
             .where((c) => c.method == 'setKeepScreenOn')
             .map((c) => (c.arguments as Map)['on'] as bool)
