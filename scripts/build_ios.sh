@@ -48,7 +48,8 @@ fi
 
 if [[ "$target" == "all" || "$target" == "simulator" ]]; then
   # The simulator runs the full application with a CI-only startup diagnostic.
-  flutter build ios --simulator --debug --no-codesign --no-pub \
+  # Xcode ad-hoc signs the simulator app and its embedded media frameworks.
+  flutter build ios --simulator --debug --no-pub \
     --dart-define=FQAPP_IOS_SMOKE=true \
     --dart-define="FQAPP_BUILD_CHANNEL=$build_channel" \
     --dart-define="FQAPP_BUILD_SHA=$build_sha"
