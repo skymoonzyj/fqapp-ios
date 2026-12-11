@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:hive_ce/hive.dart';
 
 import 'app_log.dart';
+import 'ios_storage_protection.dart';
 import 'secure_key_provider.dart';
 
 /// Startup-only migration, before any store opens a box. Keep this step for
@@ -11,12 +12,20 @@ import 'secure_key_provider.dart';
 class LegacyEncryptedHiveMigration {
   LegacyEncryptedHiveMigration._();
 
-  static Future<void> run({SecureKeyProvider? keys}) async {
+  // These boxes contain only server-supplied recommendations. They can be
+  // fetched again without losing a user's library, progress, or downloads.
+  static const _replaceableCaches = {'rank_cache_v1', 'home_feed_cache_v1'};
+
+  static Future<void> run({
+    SecureKeyProvider? keys,
+    bool? requireRecovery,
+  }) async {
+    final strict = requireRecovery ?? Platform.isIOS;
     final homePath = (Hive as dynamic).homePath as String?;
     if (homePath == null) throw StateError('Hive 尚未初始化');
     final home = Directory(homePath);
     final names = <String>{};
-    final pattern = RegExp(r'^(.+)_enc\.(hive|hivec|lock)$');
+    final pattern = RegExp(r'^(.+)_enc\.(hive|hivec)$');
     // Never recurse into quarantine or touch files preserved by older builds.
     for (final file in home.listSync(followLinks: false).whereType<File>()) {
       final match = pattern.firstMatch(file.uri.pathSegments.last);
@@ -25,19 +34,28 @@ class LegacyEncryptedHiveMigration {
     if (names.isEmpty) return;
     final key = await (keys ?? SecureKeyProvider.instance).readHiveKey();
     if (key == null) {
+      if (strict && names.any((name) => !_replaceableCaches.contains(name))) {
+        throw StateError('旧书架密钥暂不可用，已保留原数据。请解锁设备并重试。');
+      }
       AppLog.w('hive', '旧 Hive 密钥不可用，保留加密箱原文件，以明文箱继续启动；旧数据未恢复');
       return;
     }
     for (final name in names.toList()..sort()) {
-      await _migrate(home, name, key);
+      await _migrate(
+        home,
+        name,
+        key,
+        strict: strict && !_replaceableCaches.contains(name),
+      );
     }
   }
 
   static Future<void> _migrate(
     Directory home,
     String name,
-    List<int> key,
-  ) async {
+    List<int> key, {
+    required bool strict,
+  }) async {
     final encryptedName = '${name}_enc';
     if (Hive.isBoxOpen(name) || Hive.isBoxOpen(encryptedName)) {
       throw StateError('旧加密箱迁移必须在 store 初始化前运行：$name');
@@ -64,6 +82,7 @@ class LegacyEncryptedHiveMigration {
           crashRecovery: false,
         );
       } catch (error, stack) {
+        if (strict) rethrow;
         AppLog.w(
           'hive',
           '旧加密箱 $encryptedName 不可读，保留原文件；旧数据未恢复',
@@ -74,10 +93,15 @@ class LegacyEncryptedHiveMigration {
       }
 
       plain = await Hive.openLazyBox<dynamic>(name);
+      await IosStorageProtection.boxOpened(name);
       final copied = <dynamic>{};
       final batch = <dynamic, dynamic>{};
       for (final entryKey in encrypted.keys) {
-        final (readable, value) = await _readEncrypted(encrypted, entryKey);
+        final (readable, value) = await _readEncrypted(
+          encrypted,
+          entryKey,
+          strict: strict,
+        );
         if (!readable) return;
         // Even conflicts must decode: unreadable source data is never deleted.
         if (plain.containsKey(entryKey)) continue;
@@ -101,7 +125,11 @@ class LegacyEncryptedHiveMigration {
         }
         final persisted = await plain.get(entryKey);
         if (!copied.contains(entryKey)) continue;
-        final (readable, value) = await _readEncrypted(encrypted, entryKey);
+        final (readable, value) = await _readEncrypted(
+          encrypted,
+          entryKey,
+          strict: strict,
+        );
         if (!readable) return;
         if (!_sameValue(value, persisted)) {
           throw StateError('旧加密箱 $encryptedName 迁移校验失败，保留原文件');
@@ -130,11 +158,13 @@ class LegacyEncryptedHiveMigration {
   // Only source reads degrade; destination write/verification errors propagate.
   static Future<(bool, dynamic)> _readEncrypted(
     LazyBox<dynamic> box,
-    dynamic key,
-  ) async {
+    dynamic key, {
+    required bool strict,
+  }) async {
     try {
       return (true, await box.get(key));
     } catch (error, stack) {
+      if (strict) rethrow;
       AppLog.w(
         'hive',
         '旧加密箱 ${box.name} 条目不可读，保留原文件；旧数据未完整恢复',

@@ -23,9 +23,16 @@ class IosPlatform {
     // media_kit 的 mpv 接口必须在构造 Player 之前初始化。桌面在
     // `DesktopPlatform.initialize()` 里顺带做,而 iOS 不跑那套窗口初始化。
     MediaKit.ensureInitialized();
+    const memoryChannel = MethodChannel('fqapp/fair_memory');
+    memoryChannel.setMethodCallHandler(
+      (call) => PlatformChannels.notify(
+        memoryChannel.name,
+        call.method,
+        call.arguments,
+      ),
+    );
     PlatformChannels.events = (name) {
-      if (name == 'fqapp/native_player/events' ||
-          name == 'fqapp/reader/events') {
+      if (name == 'fqapp/native_player/events') {
         return DesktopPlatform.instance.events(name);
       }
       return EventChannel(name).receiveBroadcastStream();
@@ -56,18 +63,25 @@ class IosPlatform {
             if (owner != null) await IosAudioSession.stop(owner: owner);
             return null;
           }
-          // 亮屏锁与其他播放器指令都落到 DesktopPlatform:它的
-          // reader/player 双投票是唯一的所有权来源,谁都不许单方面关掉对方
-          // 要的常亮(见 _setAwake)。
+          if (method == 'setKeepScreenOn') {
+            await const MethodChannel(
+              'fqapp/reader',
+            ).invokeMethod<void>('setPlayerAwake', arguments);
+            return null;
+          }
           return DesktopPlatform.instance.invoke(channel, method, arguments);
-        // 文件通路(备份、本地书籍、TXT/日志导出、番茄分卷)与阅读器设备
-        // 状态复用桌面实现:`_save` 在 iOS 上换成系统分享面板,pickBook 与
-        // openBackup 换成语义等价的 UTI(见 desktop_platform.dart)。
+        // 文件通路复用桌面实现，iOS 分享和类型筛选由平台适配器处理。
         case 'fqapp/library_backup':
         case 'fqapp/local_books':
         case 'fqapp/downloads':
-        case 'fqapp/reader':
           return DesktopPlatform.instance.invoke(channel, method, arguments);
+        case 'fqapp/reader':
+          if (method == 'pickImage') {
+            return DesktopPlatform.instance.invoke(channel, method, arguments);
+          }
+          return MethodChannel(
+            channel,
+          ).invokeMethod<dynamic>(method, arguments);
         case 'fqapp/system_tts':
           final iosSession = IosAudioSession.generation;
           final result = await MethodChannel(

@@ -53,11 +53,7 @@ def bootstrap(config_path, home=DEFAULT_HOME, installed_expiry=None):
     manifest = {key: cfg[key] for key in ('bundle_id', 'version', 'build')}
     manifest['files'] = inventory(source)
     renew.verify_source(source, manifest, cfg)
-    # Preserve the existing engine's supported Flutter payload boundary.
-    if len(list((source / 'Frameworks').glob('*.framework'))) != 13:
-        raise ValueError('This engine supports the existing 13-framework fqapp payload only')
-    if not (source / 'Runner').is_file() or not (source / 'Frameworks/App.framework/App').is_file():
-        raise ValueError('Runner and App.framework executables are required')
+    renew.signing_frameworks(source)
     project_root = project.parent
     project_inputs = {}
     for relative in PROJECT_FILES:

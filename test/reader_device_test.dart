@@ -37,12 +37,14 @@ void main() {
         await device.setBrightness(followSystem: false, brightness: 0.25),
         isTrue,
       );
+      await device.keepScreenOn(true);
       await device.suspend();
       await device.start(followSystem: false, brightness: 0.25);
       await device.close();
       expect(calls.map((call) => call.method), [
         'start',
         'setBrightness',
+        'keepScreenOn',
         'suspend',
         'start',
         'stop',
@@ -58,7 +60,8 @@ void main() {
         await device.setBrightness(followSystem: true, brightness: 0.5),
         isFalse,
       );
-      expect(calls, hasLength(5));
+      await device.keepScreenOn(true);
+      expect(calls, hasLength(6));
     },
   );
 

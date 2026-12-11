@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../services/linux_platform.dart' show isLinuxDesktop;
+import '../services/platform_capabilities.dart';
 import '../services/reader_device.dart';
 import '../services/reader_preferences.dart';
 import '../widgets/home/home_design.dart';
@@ -544,9 +545,8 @@ class _ReaderPreferencesPageState extends State<ReaderPreferencesPage>
               _sliderRow(
                 label: '字号',
                 // 官方滑条走档位表下标（每格一档），存盘仍是字号本身。
-                value: ReaderPreferences.fontSizeIndex(
-                  _value.fontSize,
-                ).toDouble(),
+                value: ReaderPreferences.fontSizeIndex(_value.fontSize)
+                    .toDouble(),
                 min: 0,
                 max: (ReaderPreferences.fontSizes.length - 1).toDouble(),
                 divisions: ReaderPreferences.fontSizes.length - 1,
@@ -667,12 +667,13 @@ class _ReaderPreferencesPageState extends State<ReaderPreferencesPage>
                   ),
                 ),
               ),
-              _switchRow(
-                '音量键翻页',
-                _value.volumeKeyTurn,
-                (enabled) =>
-                    _apply((value) => value.copyWith(volumeKeyTurn: enabled)),
-              ),
+              if (supportsReaderHardwarePaging)
+                _switchRow(
+                  '音量键翻页',
+                  _value.volumeKeyTurn,
+                  (enabled) =>
+                      _apply((value) => value.copyWith(volumeKeyTurn: enabled)),
+                ),
               _choiceRow(
                 label: '阅读信息',
                 choices: [

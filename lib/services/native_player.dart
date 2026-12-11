@@ -707,7 +707,7 @@ class NativePlayer {
     if (_playWhenReady == value) return;
     _playWhenReady = value;
     _playWhenReadyCtrl.add(value);
-    _syncWindowsAwake();
+    _syncPlaybackAwake();
   }
 
   /// 复用同一个 native 播放器打开新的音源（iOS 后台切章专用）。
@@ -758,7 +758,7 @@ class NativePlayer {
     _position = position;
     _completed = false;
     _positionCtrl.add(position);
-    _syncWindowsAwake();
+    _syncPlaybackAwake();
   }
 
   Future<void> setVolume(double volume) =>
@@ -778,13 +778,15 @@ class NativePlayer {
         .timeout(_methodTimeout);
   }
 
-  static bool _windowsAwakeWanted = false;
-  static bool? _windowsAwakeApplied = false;
-  static Future<void>? _windowsAwakeFlight;
-  static Timer? _windowsAwakeRetry;
+  static bool _playbackAwakeWanted = false;
+  static bool? _playbackAwakeApplied = false;
+  static Future<void>? _playbackAwakeFlight;
+  static Timer? _playbackAwakeRetry;
 
-  static void _syncWindowsAwake() {
-    if (!isWindowsDesktop) return;
+  static bool get managesPlaybackAwake => isWindowsDesktop || isIOSPlatform;
+
+  static void _syncPlaybackAwake() {
+    if (!managesPlaybackAwake) return;
     final active = _instances.values.where(
       (player) =>
           !player.audioOnly &&
@@ -794,7 +796,7 @@ class NativePlayer {
           player._lastError == null,
     );
     final on = active.isNotEmpty;
-    if (on != _windowsAwakeWanted) {
+    if (on != _playbackAwakeWanted) {
       AppLog.d(
         'player-awake',
         'playback vote on=$on players=${active.map((p) => p.playerId).join(',')}',
@@ -803,25 +805,25 @@ class NativePlayer {
     unawaited(setKeepScreenOn(on));
   }
 
-  /// Windows owns one player vote across full-page, inline and pooled players.
+  /// One playback vote covers full-page, inline and pooled video players.
   /// A failed acknowledgement leaves OS state unknown, including on release.
   static Future<void> setKeepScreenOn(bool on) {
-    if (!isWindowsDesktop) return _sendKeepScreenOn(on);
-    _windowsAwakeWanted = on;
-    final flight = _windowsAwakeFlight;
+    if (!managesPlaybackAwake) return _sendKeepScreenOn(on);
+    _playbackAwakeWanted = on;
+    final flight = _playbackAwakeFlight;
     if (flight != null) return flight;
-    if (_windowsAwakeApplied == on) return Future<void>.value();
-    _windowsAwakeRetry?.cancel();
-    _windowsAwakeRetry = null;
-    return _windowsAwakeFlight = _applyWindowsAwake(on);
+    if (_playbackAwakeApplied == on) return Future<void>.value();
+    _playbackAwakeRetry?.cancel();
+    _playbackAwakeRetry = null;
+    return _playbackAwakeFlight = _applyPlaybackAwake(on);
   }
 
-  static Future<void> _applyWindowsAwake(bool on) async {
+  static Future<void> _applyPlaybackAwake(bool on) async {
     try {
       await _sendKeepScreenOn(on);
-      _windowsAwakeApplied = on;
+      _playbackAwakeApplied = on;
     } catch (error, stack) {
-      _windowsAwakeApplied = null;
+      _playbackAwakeApplied = null;
       AppLog.w(
         'player-awake',
         'Windows keep screen on failed on=$on; retry in 2s',
@@ -829,14 +831,14 @@ class NativePlayer {
         stack: stack,
       );
     } finally {
-      _windowsAwakeFlight = null;
-      if (_windowsAwakeWanted != _windowsAwakeApplied) {
-        if (_windowsAwakeWanted != on) {
-          unawaited(setKeepScreenOn(_windowsAwakeWanted));
+      _playbackAwakeFlight = null;
+      if (_playbackAwakeWanted != _playbackAwakeApplied) {
+        if (_playbackAwakeWanted != on) {
+          unawaited(setKeepScreenOn(_playbackAwakeWanted));
         } else {
-          _windowsAwakeRetry = Timer(const Duration(seconds: 2), () {
-            _windowsAwakeRetry = null;
-            unawaited(setKeepScreenOn(_windowsAwakeWanted));
+          _playbackAwakeRetry = Timer(const Duration(seconds: 2), () {
+            _playbackAwakeRetry = null;
+            unawaited(setKeepScreenOn(_playbackAwakeWanted));
           });
         }
       }
@@ -955,7 +957,7 @@ class NativePlayer {
       unawaited(IosAudioSession.stop(owner: iosMediaOwner));
     }
     _disposed = true;
-    _syncWindowsAwake();
+    _syncPlaybackAwake();
     _desktopPlaybackOwner = null;
     _desktopPlaybackAction = null;
     if (identical(_desktopPlaybackTarget, this)) _desktopPlaybackTarget = null;
@@ -997,7 +999,7 @@ class NativePlayer {
 
   Future<void> _disposeNative(int playerId) async {
     _instances.remove(playerId);
-    _syncWindowsAwake();
+    _syncPlaybackAwake();
     _retire(playerId);
     try {
       await _channel
@@ -1018,7 +1020,7 @@ class NativePlayer {
   void _handleChannelError(Object error, StackTrace stackTrace) {
     if (_disposed) return;
     _lastError = error;
-    _syncWindowsAwake();
+    _syncPlaybackAwake();
     if (!_createdCompleter.isCompleted) {
       _createdCompleter.completeError(error, stackTrace);
     }
@@ -1101,7 +1103,7 @@ class NativePlayer {
           }),
         );
         _lastError = error;
-        _syncWindowsAwake();
+        _syncPlaybackAwake();
         if (!_createdCompleter.isCompleted) {
           _createdCompleter.completeError(error);
         }
@@ -1148,7 +1150,7 @@ class NativePlayer {
         if (value is! bool) return;
         _completed = value;
         _completedCtrl.add(_completed);
-        _syncWindowsAwake();
+        _syncPlaybackAwake();
       case 'buffering':
         final value = event['value'];
         if (value is! bool) return;

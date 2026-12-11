@@ -313,15 +313,16 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(outcome['status'], 'renewed')
         self.assertTrue(outcome['paused'])
 
-    def prepare_native_source(self):
+    def prepare_native_source(self, names=renew.LEGACY_FRAMEWORKS):
         app = Path(self.cfg['source_app'])
         app.mkdir(parents=True)
         (app / 'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleIdentifier=BUNDLE,
             CFBundleShortVersionString='1.0.0', CFBundleVersion='1')))
         (app / 'Runner').write_bytes(b'actual Flutter application')
-        for name in ['App', 'Flutter'] + ['Plugin%02d' % i for i in range(11)]:
+        for name in names:
             framework = app / 'Frameworks' / (name + '.framework')
             framework.mkdir(parents=True)
+            (framework / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': name}))
             (framework / name).write_bytes(b'framework executable')
         manifest = {'bundle_id': BUNDLE, 'version': '1.0.0', 'build': '1', 'files': {}}
         for path in app.rglob('*'):
@@ -344,6 +345,30 @@ class EngineTests(unittest.TestCase):
         self.assertEqual((source / 'Frameworks/App.framework/App').stat().st_mode, before)
         self.assertFalse((source / 'embedded.mobileprovision').exists())
 
+    def test_media_frameworks_all_signed_before_app(self):
+        source = self.prepare_native_source(renew.MEDIA_FRAMEWORKS)
+        self.assertEqual(len(renew.signing_frameworks(source)), 32)
+        home = self.prepare_home()
+        with mock.patch.object(renew, 'CommandRunner', fake_runner(self.cfg, expected_frameworks=32)), \
+             mock.patch.object(renew, 'utcnow', lambda: NOW):
+            result, code = renew.execute(home, 'renew', now=NOW)
+        self.assertEqual(code, 0, result)
+        self.assertTrue((Path(result['last_run_dir']) / 'installed-actual-app').exists())
+
+    def test_unknown_or_nested_code_refused(self):
+        app = self.prepare_native_source()
+        frameworks = app / 'Frameworks'
+        # Keep the framework count constant but substitute an unknown component.
+        mp = frameworks / 'media_kit_video.framework'
+        unknown = frameworks / 'other.framework'
+        mp.rename(unknown)
+        with self.assertRaises(renew.RenewalError):
+            renew.signing_frameworks(app)
+        unknown.rename(mp)
+        (mp / 'Nested.framework').mkdir()
+        with self.assertRaises(renew.RenewalError):
+            renew.signing_frameworks(app)
+
     def test_native_failed_install_receipt_or_version_never_advances_expiry(self):
         self.prepare_native_source()
         home = self.prepare_home()
@@ -363,7 +388,7 @@ class EngineTests(unittest.TestCase):
                     self.assertFalse((Path(result['last_run_dir']) / 'DerivedData').exists())
 
 
-def fake_runner(cfg, failure=None):
+def fake_runner(cfg, failure=None, expected_frameworks=13):
     """External tools alone are replaced; real engine filesystem/state flow runs."""
     class FakeRunner:
         def __init__(self, run, lock_fd=None):
@@ -410,7 +435,7 @@ def fake_runner(cfg, failure=None):
                         assert '--entitlements' not in argv
                         self.framework_count += 1
                     else:
-                        assert target.name == 'Runner.app' and self.framework_count == 13
+                        assert target.name == 'Runner.app' and self.framework_count == expected_frameworks
                         assert '--generate-entitlement-der' in argv
                         self.app_signed = True
                 if '--verify' in argv and target.name == 'Runner.app':

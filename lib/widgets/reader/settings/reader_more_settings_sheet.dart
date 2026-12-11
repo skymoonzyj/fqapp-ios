@@ -1,8 +1,10 @@
 import '../../../services/drama_feature_preferences.dart';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../../services/linux_platform.dart';
+import '../../../services/platform_capabilities.dart';
 import '../../../services/reader_preferences.dart';
 import '../../app_ui/app_ui_scope.dart';
 import '../reader_tap_zone_sheet.dart';
@@ -180,7 +182,7 @@ class _ReaderMoreSettingsSheetState
       if (_shows(ReaderBehaviorCategory.operations)) ...[
         const ReaderSettingsSectionHeader(title: '操作'),
         ReaderSettingsNavRow(label: '点击区域', onTap: _editTapZones),
-        if (!isLinuxDesktop)
+        if (supportsReaderHardwarePaging)
           ReaderSettingsSwitchRow(
             label: '音量键翻页',
             value: value.volumeKeyTurn,

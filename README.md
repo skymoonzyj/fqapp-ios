@@ -1,3 +1,20 @@
+# 什锦铺 · fqapp iOS 移植版
+
+当前源码版本为 **1.0.207（213）**，支持 iPhone、iPad 和 iOS 16.0 及以上版本。应用包含小说与本地 TXT/EPUB 阅读、听书、短剧、漫画、书架备份和 WebDAV 多端同步。[上游源码](https://github.com/ch6vip/novel-sound/tree/d4192b9ad13a4f5113ef28b30ee8018549a33fab) · [移植来源记录](SOURCE_PROVENANCE.json)
+
+| 版本 | 获取方式 | iOS 播放能力 |
+| --- | --- | --- |
+| 1.0.207（213） | [iOS 构建作业](https://github.com/skymoonzyj/fqapp-ios/actions/workflows/ios.yml) 成功后下载 `fqapp-ios-unsigned`，或[本地构建](IOS.md) | 使用上游 media_kit，支持后台听书、系统朗读和锁屏控制。当前版本缺少画中画。 |
+| 1.0.127（132） | [旧版 IPA、安装说明与 SHA-256](https://github.com/skymoonzyj/fqapp-ios/releases/tag/ios-v1.0.127-build132) | 使用原生 AVPlayer，可用于需要画中画的设备。 |
+
+两个版本的 IPA 都需要自行签名。覆盖升级请沿用原签名团队和 Bundle ID（默认 `com.fqapp.fqapp`），安装前可先导出书架备份，并单独保留本地书籍文件。新版首次启动会迁移旧版加密书架，请保持设备已解锁。旧版 IPA 适合继续使用旧版的用户，降级无法反向迁移新版书架。
+
+iOS 构建、模拟器启动检查和签名配置见 [iOS 开发说明](IOS.md)。macOS 续签工具的适用条件见[续签工具说明](tools/autorenew/README.md)。
+
+---
+
+以下是上游项目说明，下载入口和支持渠道指向上游。
+
 <p align="center">
   <img src="assets/images/app_logo.webp" width="120" alt="什锦铺">
 </p>

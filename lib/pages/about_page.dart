@@ -10,7 +10,7 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/app_build_info.dart';
-import '../services/desktop_platform.dart' show isWindowsDesktop;
+import '../services/desktop_platform.dart' show isIOSPlatform, isWindowsDesktop;
 import '../widgets/app_ui/app_ui_scope.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/settings/classic_settings_icons.dart';
@@ -210,6 +210,9 @@ class _AboutInfoCard extends StatelessWidget {
           size: mobile ? 16 : 15,
           color: classic ? palette.muted : scheme.onSurfaceVariant,
         );
+        final repository = isIOSPlatform
+            ? 'github.com/skymoonzyj/fqapp-ios'
+            : 'github.com/ch6vip/novel-sound';
         final rows = <Widget>[
           _InfoRow(
             icon: LucideIcons.badge_check,
@@ -234,10 +237,8 @@ class _AboutInfoCard extends StatelessWidget {
             icon: LucideIcons.square_arrow_out_up_right,
             title: '检查更新',
             subtitle: '前往 GitHub 发布页查看新版本',
-            onTap: () => _launchExternalUrl(
-              context,
-              'https://github.com/ch6vip/novel-sound/releases',
-            ),
+            onTap: () =>
+                _launchExternalUrl(context, 'https://$repository/releases'),
           ),
           _InfoRow(
             icon: LucideIcons.scale,
@@ -255,20 +256,15 @@ class _AboutInfoCard extends StatelessWidget {
           _InfoRow(
             icon: LucideIcons.code_xml,
             title: '源代码',
-            subtitle: 'github.com/ch6vip/novel-sound',
-            onTap: () => _launchExternalUrl(
-              context,
-              'https://github.com/ch6vip/novel-sound',
-            ),
+            subtitle: repository,
+            onTap: () => _launchExternalUrl(context, 'https://$repository'),
           ),
           _InfoRow(
             icon: LucideIcons.message_square,
             title: '问题反馈',
             subtitle: '前往 GitHub Issues 提交',
-            onTap: () => _launchExternalUrl(
-              context,
-              'https://github.com/ch6vip/novel-sound/issues',
-            ),
+            onTap: () =>
+                _launchExternalUrl(context, 'https://$repository/issues'),
           ),
         ];
         if (classic) return SettingsGroupCard(children: rows);

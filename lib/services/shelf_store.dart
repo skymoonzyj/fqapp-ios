@@ -1,3 +1,5 @@
+import 'ios_managed_paths.dart';
+
 import 'package:flutter/foundation.dart';
 import 'package:hive_ce/hive.dart';
 
@@ -24,9 +26,11 @@ class ShelfRecord {
 /// Note: 官方把「加入书架 / 追剧」存在账号上，这里退化为本地集合；理由与被否掉的
 /// 方案见 .agents/notes/implemented/feature/2026-09-20-official-bookshelf.md
 class ShelfStore {
-  ShelfStore._();
+  ShelfStore({IosManagedPaths? managedPaths})
+    : _managedPaths = managedPaths ?? IosManagedPaths.instance;
 
-  static final ShelfStore instance = ShelfStore._();
+  static final ShelfStore instance = ShelfStore();
+  final IosManagedPaths _managedPaths;
 
   static const boxName = 'shelf';
 
@@ -64,6 +68,7 @@ class ShelfStore {
 
   Future<void> init() async {
     if (_openBox != null) return;
+    await _managedPaths.initialize();
     final box = await Hive.openBox<dynamic>(boxName);
     await _migrateShuqiReaderEntries(box);
     _box = box;
@@ -280,11 +285,11 @@ class ShelfStore {
     return true;
   }
 
-  static Map<String, dynamic> _recordOf(MediaItem item, DateTime addedAt) => {
+  Map<String, dynamic> _recordOf(MediaItem item, DateTime addedAt) => {
     'id': item.id,
     'kind': item.kind,
     'title': item.title,
-    'cover': item.cover,
+    'cover': _cover(item.id, item.cover, persist: true),
     'author': item.author,
     'badge': item.badge,
     'ep': item.ep,
@@ -298,6 +303,22 @@ class ShelfStore {
     'episodeId': item.episodeId,
     'addedAt': addedAt.millisecondsSinceEpoch,
   };
+
+  String _cover(String id, String value, {bool persist = false}) {
+    if (!_managedPaths.enabled ||
+        !RegExp(r'^local_[0-9]+_[a-f0-9]+$').hasMatch(id)) {
+      return value;
+    }
+    final path = _managedPaths.resolve(value, IosManagedFile.bookCover);
+    // A local book cannot borrow another imported book's artwork.
+    if (path == null ||
+        (path.isNotEmpty && !path.endsWith('/$id/${path.split('/').last}'))) {
+      return '';
+    }
+    return persist
+        ? _managedPaths.persist(path, IosManagedFile.bookCover)
+        : path;
+  }
 
   static DateTime _addedAt(Map<dynamic, dynamic> raw) {
     final value = raw['addedAt'];
@@ -317,7 +338,7 @@ class ShelfStore {
   /// The source is resolved in three steps: an explicit valid `source` field,
   /// then the source prefix of the storage key (self-healing for records
   /// written before that field existed), then fanqie.
-  static MediaItem? _itemFrom(Map<dynamic, dynamic> raw, {String? storageKey}) {
+  MediaItem? _itemFrom(Map<dynamic, dynamic> raw, {String? storageKey}) {
     final id = raw['id']?.toString() ?? '';
     final title = raw['title']?.toString() ?? '';
     if (id.isEmpty && title.isEmpty) return null;
@@ -329,7 +350,7 @@ class ShelfStore {
     return MediaItem(
       id: id,
       title: title.isEmpty ? '未知作品' : title,
-      cover: raw['cover']?.toString() ?? '',
+      cover: _cover(id, raw['cover']?.toString() ?? ''),
       author: raw['author']?.toString() ?? '',
       badge: raw['badge']?.toString() ?? '',
       ep: raw['ep']?.toString() ?? '',

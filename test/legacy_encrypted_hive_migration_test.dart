@@ -127,6 +127,65 @@ void main() {
     },
   );
 
+  test(
+    'iOS unlock retry recovers the encrypted shelf before opening writable stores',
+    () async {
+      await encrypted('shelf', {
+        'book': {'title': '离线书籍'},
+      });
+      final original = File(
+        '${directory.path}/shelf_enc.hive',
+      ).readAsBytesSync();
+      storage.value = null;
+      await expectLater(
+        LegacyEncryptedHiveMigration.run(keys: provider, requireRecovery: true),
+        throwsStateError,
+      );
+      expect(await Hive.boxExists('shelf'), isFalse);
+      expect(
+        File('${directory.path}/shelf_enc.hive').readAsBytesSync(),
+        original,
+      );
+
+      storage.value = base64Encode(key);
+      provider.retryFailedLoads();
+      await LegacyEncryptedHiveMigration.run(
+        keys: provider,
+        requireRecovery: true,
+      );
+      final shelf = await Hive.openBox<dynamic>('shelf');
+      expect(shelf.get('book')['title'], '离线书籍');
+    },
+  );
+
+  test(
+    'damaged optional recommendation caches allow iOS library migration',
+    () async {
+      await encrypted('shelf', {'book': 'saved'});
+      for (final cache in ['rank_cache_v1', 'home_feed_cache_v1']) {
+        await encrypted(cache, {'recommendation': 'cached'});
+        File(
+          '${directory.path}/${cache}_enc.hive',
+        ).writeAsBytesSync([1, 2, 3], mode: FileMode.append);
+      }
+      await LegacyEncryptedHiveMigration.run(
+        keys: provider,
+        requireRecovery: true,
+      );
+      expect((await Hive.openBox<dynamic>('shelf')).get('book'), 'saved');
+      for (final cache in ['rank_cache_v1', 'home_feed_cache_v1']) {
+        expect(await Hive.boxExists('${cache}_enc'), isTrue);
+      }
+      // Even after a relaunch with missing Keychain access, the remaining
+      // optional caches must not prevent an already migrated shelf from opening.
+      storage.value = null;
+      await LegacyEncryptedHiveMigration.run(
+        keys: SecureKeyProvider(storage: storage),
+        requireRecovery: true,
+      );
+    },
+  );
+
   for (final failure in [
     'missing',
     'malformed',

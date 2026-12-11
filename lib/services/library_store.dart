@@ -1,3 +1,5 @@
+import 'ios_storage_protection.dart';
+
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -183,15 +185,24 @@ class LibraryStore implements ReaderStore {
     _localHistoryCount = null;
     _histBox = await StartupFailure.run(
       StartupStage.history,
-      () => Hive.openBox(_histBoxName),
+      () => IosStorageProtection.afterOpen(
+        _histBoxName,
+        Hive.openBox<dynamic>(_histBoxName),
+      ),
     );
     _readTimeBox = await StartupFailure.run(
       StartupStage.readingStatistics,
-      () => Hive.openBox(_readTimeBoxName),
+      () => IosStorageProtection.afterOpen(
+        _readTimeBoxName,
+        Hive.openBox<dynamic>(_readTimeBoxName),
+      ),
     );
     _watchedBox = await StartupFailure.run(
       StartupStage.watchedEpisodes,
-      () => Hive.openBox(_watchedBoxName),
+      () => IosStorageProtection.afterOpen(
+        _watchedBoxName,
+        Hive.openBox<dynamic>(_watchedBoxName),
+      ),
     );
     // Hive has a directory now, so optional boxes may be opened too.
     ReaderUnderlineStore.hiveReady = true;

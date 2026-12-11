@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/services/app_theme.dart';
@@ -37,23 +38,29 @@ const _pathProviderChannel = MethodChannel('plugins.flutter.io/path_provider');
 void main() {
   late Directory temp;
 
-  setUp(() {
-    einkModeNotifier.value = false;
+  late PosterCache cache;
+  setUpAll(() {
+    TestWidgetsFlutterBinding.ensureInitialized();
     temp = Directory.systemTemp.createTempSync('fqapp_shelf_cover_test');
-    // `PosterCache` is backed by `flutter_cache_manager`, which asks
-    // path_provider for its directory. Give the widget tests a real scratch
-    // directory instead of leaving the plugin missing.
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(_pathProviderChannel, (call) async {
-          return temp.path;
-        });
+        .setMockMethodCallHandler(_pathProviderChannel, (_) async => temp.path);
+    cache = PosterCache.withConfig(
+      Config(
+        PosterCache.cacheKey,
+        repo: JsonCacheInfoRepository(path: '${temp.path}/index.json'),
+      ),
+    );
+    PosterCache.debugInstance = cache;
   });
 
-  tearDown(() {
-    einkModeNotifier.value = false;
+  tearDown(() => einkModeNotifier.value = false);
+
+  tearDownAll(() async {
+    PosterCache.debugInstance = null;
+    await cache.dispose();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(_pathProviderChannel, null);
-    if (temp.existsSync()) temp.deleteSync(recursive: true);
+    await temp.delete(recursive: true);
   });
 
   test('isRemoteCover 只认 http(s)', () {

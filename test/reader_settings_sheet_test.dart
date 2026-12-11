@@ -88,6 +88,18 @@ void main() {
     });
   }
 
+  testWidgets('iOS 操作设置隐藏原生不支持的音量键翻页', (tester) async {
+    await _openSheet(tester);
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('reader-settings-category-operations')),
+    );
+    expect(find.text('点击区域 · 正文替换'), findsOneWidget);
+    await openReaderSettingsCategory(tester, 'operations');
+    expect(find.text('音量键翻页'), findsNothing);
+    expect(find.text('点击区域'), findsOneWidget);
+    await closeReaderSettingsSheet(tester);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
   testWidgets('Android 操作设置保留音量键翻页控制', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     try {

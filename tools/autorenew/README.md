@@ -9,7 +9,7 @@ macOS 菜单栏工具，使用本机 Xcode 已登录的 Apple 开发账号，为
 - macOS 13 或更高版本、完整 Xcode、可用的 `xcrun devicectl`、`/usr/bin/python3` 和 Swift 编译器。Xcode 需要已登录可为目标设备签名的 Apple 账号，并有配置所列证书的私钥。
 - iPhone 已信任并配对该 Mac，可通过 USB 或已配置的无线连接访问；按 Xcode 要求启用开发者模式。Mac 必须已登录、唤醒且可连接 Apple 服务；关机或睡眠期间无法续签。
 - iPhone 已安装经过确认的 `com.fqapp.fqapp`。本机保留与该安装**版本号、构建号完全相同**的可信未签名 `Runner.app`，以及这次已安装签名的真实到期时间。首次安装手机 App 不由本工具完成。
-- 保留既有引擎范围：只处理无 App Extension、含 `Runner`、`App.framework/App` 和恰好 13 个 `.framework` 的 fqapp Flutter 归档。其他依赖布局需要单独验证，不能只改计数绕过检查。
+- 工具按名称和可执行文件检查两种已知的 framework 布局。1.0.127（132）含 13 个，1.0.207（213）的媒体播放依赖扩充到 32 个。两种布局都逐个签署顶层 framework，再签署 App 并执行深度校验。归档含嵌套 framework、App Extension 或独立动态库时会停止。
 - 在签名前及安装前检查手机现有版本；版本不一致时停止覆盖，防止后台装回旧版本。更新手机 App 后必须另行核实和更新运行目录里的源、清单及配置；首次配置/安装脚本不会自动覆盖现有工具或状态。
 
 ## 1. 准备本机配置

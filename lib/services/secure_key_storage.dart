@@ -21,17 +21,24 @@ abstract interface class SecureKeyStorage {
 class FlutterSecureKeyStorage implements SecureKeyStorage {
   const FlutterSecureKeyStorage([this._storage = const FlutterSecureStorage()]);
 
+  // Match the original iOS fork's device-only Keychain items during upgrade.
+  static const _iosOptions = IOSOptions(
+    accessibility: KeychainAccessibility.first_unlock_this_device,
+    synchronizable: false,
+  );
   final FlutterSecureStorage _storage;
 
   @override
-  Future<String?> read(String key) => _storage.read(key: key);
+  Future<String?> read(String key) =>
+      _storage.read(key: key, iOptions: _iosOptions);
 
   @override
   Future<void> write(String key, String value) =>
-      _storage.write(key: key, value: value);
+      _storage.write(key: key, value: value, iOptions: _iosOptions);
 
   @override
-  Future<void> delete(String key) => _storage.delete(key: key);
+  Future<void> delete(String key) =>
+      _storage.delete(key: key, iOptions: _iosOptions);
 }
 
 /// In-memory fake for tests and for environments without a platform channel.

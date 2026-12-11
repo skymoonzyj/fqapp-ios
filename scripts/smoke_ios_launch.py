@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Install the actual App, await its healthy RootShell, and retain a screenshot."""
+import argparse
 import hashlib
 import json
 import pathlib
@@ -8,6 +9,10 @@ import re
 import subprocess
 import time
 
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--device", help="UDID of the iPhone simulator to verify")
+requested = parser.parse_args().device
 
 started_at = time.monotonic()
 # One attempt hit the 180-second handshake deadline; the same App artifact
@@ -39,7 +44,12 @@ iphones = [device for runtime, devices in available["devices"].items()
            if device.get("isAvailable") and device["name"].startswith("iPhone")]
 if not iphones:
     raise SystemExit("No existing iPhone simulator is available")
-device = next((device for device in iphones if device["state"] == "Booted"), iphones[0])
+if requested:
+    device = next((phone for phone in iphones if phone["udid"] == requested), None)
+    if device is None:
+        raise SystemExit("Requested iPhone simulator is unavailable")
+else:
+    device = next((phone for phone in iphones if phone["state"] == "Booted"), iphones[0])
 udid = device["udid"]
 if device["state"] != "Booted":
     run("boot", "xcrun", "simctl", "boot", udid)

@@ -115,6 +115,7 @@ extension _ReaderPagePreferences on _ReaderPageState {
   /// 根据当前状态同步原生是否拦截音量键：仅当阅读页是当前路由、未显示控制栏、
   /// 已开启音量键翻页、且为分页模式时启用。其余情况放行系统音量。
   void _syncVolumeKeyEnabled() {
+    if (!supportsReaderHardwarePaging) return;
     unawaited(
       VolumeKeyService.instance.setEnabled(
         _routeCurrent &&

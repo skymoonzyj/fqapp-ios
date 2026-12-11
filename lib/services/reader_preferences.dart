@@ -1,3 +1,5 @@
+import 'ios_managed_paths.dart';
+
 import 'dart:convert';
 
 import 'package:flutter/painting.dart';
@@ -866,7 +868,9 @@ class ReaderPreferences {
     return _migrateReaderUnits(snapshot).normalized();
   }
 
-  static Future<ReaderPreferences> load() async {
+  static Future<ReaderPreferences> load({IosManagedPaths? managedPaths}) async {
+    final paths = managedPaths ?? IosManagedPaths.instance;
+    await paths.initialize();
     await _writes;
     final preferences = await SharedPreferences.getInstance();
     const defaults = ReaderPreferences();
@@ -934,7 +938,12 @@ class ReaderPreferences {
           _boolean(preferences, _followSystemBrightnessKey) ?? true,
       brightness: _number(preferences, _brightnessKey) ?? 0.5,
       negativeBrightness: _number(preferences, _negativeBrightnessKey) ?? 0,
-      fontPath: _string(preferences, _fontPathKey),
+      fontPath:
+          paths.resolve(
+            _string(preferences, _fontPathKey),
+            IosManagedFile.font,
+          ) ??
+          '',
       fontName: _string(preferences, _fontNameKey),
       builtinSerifFont: _boolean(preferences, _builtinSerifFontKey) ?? false,
       firstLineIndent: _boolean(preferences, _firstLineIndentKey) ?? true,
@@ -997,10 +1006,12 @@ class ReaderPreferences {
     return _migrateReaderUnits(snapshot).normalized();
   }
 
-  Future<void> save() {
+  Future<void> save({IosManagedPaths? managedPaths}) {
     final snapshot = normalized();
     final previous = _writes ?? Future<void>.value();
-    final write = previous.then((_) => snapshot._write());
+    final write = previous.then(
+      (_) => snapshot._write(managedPaths ?? IosManagedPaths.instance),
+    );
     final settled = write.catchError((Object _) {});
     _writes = settled;
     return write.whenComplete(() {
@@ -1008,9 +1019,11 @@ class ReaderPreferences {
     });
   }
 
-  Future<void> _write() async {
+  Future<void> _write(IosManagedPaths paths) async {
+    await paths.initialize();
     final preferences = await SharedPreferences.getInstance();
     final value = normalized();
+    final storedFontPath = paths.persist(value.fontPath, IosManagedFile.font);
     await Future.wait<bool>([
       preferences.setString(
         _styleKey,
@@ -1057,7 +1070,7 @@ class ReaderPreferences {
       ),
       preferences.setDouble(_brightnessKey, value.brightness),
       preferences.setDouble(_negativeBrightnessKey, value.negativeBrightness),
-      preferences.setString(_fontPathKey, value.fontPath),
+      preferences.setString(_fontPathKey, storedFontPath),
       preferences.setString(_fontNameKey, value.fontName),
       preferences.setBool(_builtinSerifFontKey, value.builtinSerifFont),
       preferences.setBool(_firstLineIndentKey, value.firstLineIndent),

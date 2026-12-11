@@ -519,48 +519,50 @@ void main() {
     expect(player.playWhenReady, false);
   });
 
-  nativeTest(
-    'Windows video awake vote follows play, buffering, pause, end and disposal',
-    (tester, player) async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
-      List<bool> votes() => calls
-          .where((c) => c.method == 'setKeepScreenOn')
-          .map((c) => (c.arguments as Map)['on'] as bool)
-          .toList();
-      try {
-        await _createPlayer(tester, player);
-        expect(
-          votes(),
-          isEmpty,
-          reason: 'a prepared/preloaded video is not playing',
-        );
-        await player.play();
-        await tester.pump();
-        expect(votes(), [true]);
-        await _sendEvent({'playerId': 71, 'type': 'playing', 'value': false});
-        await _sendEvent({'playerId': 71, 'type': 'buffering', 'value': true});
-        await tester.pump();
-        expect(votes(), [true], reason: 'buffering retains playback intent');
-        await player.pause();
-        await tester.pump();
-        expect(votes(), [true, false]);
-        await player.play();
-        await tester.pump();
-        await _sendEvent({'playerId': 71, 'type': 'completed', 'value': true});
-        await tester.pump();
-        expect(votes(), [true, false, true, false]);
-        await _sendEvent({'playerId': 71, 'type': 'completed', 'value': false});
-        await tester.pump();
-        await player.dispose();
-        await tester.pump();
-        expect(votes(), [true, false, true, false, true, false]);
-      } finally {
-        await player.dispose();
-        await tester.pump();
-        debugDefaultTargetPlatformOverride = null;
-      }
-    },
-  );
+  for (final platform in [TargetPlatform.windows, TargetPlatform.iOS]) {
+    nativeTest(
+      '${platform.name} video awake vote follows play, buffering, pause, end and disposal',
+      (tester, player) async {
+        debugDefaultTargetPlatformOverride = platform;
+        List<bool> votes() => calls
+            .where((c) => c.method == 'setKeepScreenOn')
+            .map((c) => (c.arguments as Map)['on'] as bool)
+            .toList();
+        try {
+          await _createPlayer(tester, player);
+          expect(
+            votes(),
+            isEmpty,
+            reason: 'a prepared/preloaded video is not playing',
+          );
+          await player.play();
+          await tester.pump();
+          expect(votes(), [true]);
+          await _sendEvent({'playerId': 71, 'type': 'playing', 'value': false});
+          await _sendEvent({'playerId': 71, 'type': 'buffering', 'value': true});
+          await tester.pump();
+          expect(votes(), [true], reason: 'buffering retains playback intent');
+          await player.pause();
+          await tester.pump();
+          expect(votes(), [true, false]);
+          await player.play();
+          await tester.pump();
+          await _sendEvent({'playerId': 71, 'type': 'completed', 'value': true});
+          await tester.pump();
+          expect(votes(), [true, false, true, false]);
+          await _sendEvent({'playerId': 71, 'type': 'completed', 'value': false});
+          await tester.pump();
+          await player.dispose();
+          await tester.pump();
+          expect(votes(), [true, false, true, false, true, false]);
+        } finally {
+          await player.dispose();
+          await tester.pump();
+          debugDefaultTargetPlatformOverride = null;
+        }
+      },
+    );
+  }
 
   nativeTest('Windows audio-only playback never requests display wakefulness', (
     tester,

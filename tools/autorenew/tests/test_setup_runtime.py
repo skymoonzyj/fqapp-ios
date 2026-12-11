@@ -33,9 +33,10 @@ class SetupTests(unittest.TestCase):
             'CFBundleShortVersionString': self.cfg['version'],
             'CFBundleVersion': self.cfg['build'], 'CFBundleExecutable': 'Runner'}))
         (self.app / 'Runner').write_bytes(b'offline test executable')
-        for name in ['App', 'Flutter'] + ['Plugin%02d' % i for i in range(11)]:
+        for name in renew.LEGACY_FRAMEWORKS:
             framework = self.app / 'Frameworks' / (name + '.framework')
             framework.mkdir(parents=True)
+            (framework / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': name}))
             (framework / name).write_bytes(b'offline framework')
         self.project = Path(self.cfg['provisioning_project'])
         self.project.mkdir(parents=True)

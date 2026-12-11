@@ -38,6 +38,16 @@ void main() {
     expect(await storage.read('k'), isNull);
   });
 
+  test('a locked legacy Keychain cannot trigger a replacement key', () async {
+    final primary = _FakeStorage();
+    final storage = MigratingSecureKeyStorage(
+      primary: primary,
+      legacy: _ThrowingStorage(),
+    );
+    expect(await SecureKeyProvider(storage: storage).devicePoolKey(), isNull);
+    expect(primary.writes, 0);
+  });
+
   test('a transient primary failure is rethrown, not read as absent', () async {
     // Returning null here would make SecureKeyProvider mint a different device-pool key.
     final storage = MigratingSecureKeyStorage(

@@ -6,7 +6,7 @@ import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
-import '../../services/linux_platform.dart';
+import '../../services/platform_capabilities.dart';
 import '../../services/reader_device.dart';
 import '../../services/reader_preferences.dart';
 import '../../services/reader_config_values.dart';
@@ -1037,7 +1037,7 @@ class _ReaderAppearanceSheetState
         'operations',
         '操作',
         CupertinoIcons.hand_draw,
-        isLinuxDesktop ? '点击区域 · 正文替换' : '点击区域 · 音量键 · 正文替换',
+        supportsReaderHardwarePaging ? '点击区域 · 音量键 · 正文替换' : '点击区域 · 正文替换',
       ),
       if (widget.onMarks != null)
         const ReaderSettingsCategory(

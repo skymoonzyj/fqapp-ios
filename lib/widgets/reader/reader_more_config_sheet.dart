@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../services/desktop_platform.dart' show isIOSPlatform;
+import '../../services/platform_capabilities.dart';
 import '../../services/reader_menu_settings.dart';
 import '../../services/reader_preferences.dart';
 import 'reader_menu_settings_sheet.dart';
@@ -171,10 +173,12 @@ class _ReaderMoreConfigEditorState extends State<_ReaderMoreConfigEditor> {
       '2': '横屏双页',
       '3': '平板或横屏双页',
     }),
-    const ReaderSettingsSectionHeader(title: '按键翻页'),
-    _flag('长按按键连续翻页', 'keyPageOnLongPress'),
-    _keys('上一页键码', 'prevKeyCodes'),
-    _keys('下一页键码', 'nextKeyCodes'),
+    if (supportsReaderHardwarePaging) ...[
+      const ReaderSettingsSectionHeader(title: '按键翻页'),
+      _flag('长按按键连续翻页', 'keyPageOnLongPress'),
+      _keys('上一页键码', 'prevKeyCodes'),
+      _keys('下一页键码', 'nextKeyCodes'),
+    ],
     const ReaderSettingsSectionHeader(title: '触摸翻页'),
     _number('滑动触发距离', 'pageTouchSlop', 9999),
     _number('点击触发距离', 'pageTouchClick', 399),
@@ -211,14 +215,15 @@ class _ReaderMoreConfigEditorState extends State<_ReaderMoreConfigEditor> {
             ],
             const ReaderSettingsDivider(),
             const ReaderSettingsSectionHeader(title: '界面'),
-            _choice('屏幕方向', 'screenOrientation', const {
-              '0': '跟随系统',
-              '1': '竖屏',
-              '2': '横屏',
-              '3': '跟随传感器',
-              '4': '反向竖屏',
-              '5': '反向横屏',
-            }),
+            if (!isIOSPlatform)
+              _choice('屏幕方向', 'screenOrientation', const {
+                '0': '跟随系统',
+                '1': '竖屏',
+                '2': '横屏',
+                '3': '跟随传感器',
+                '4': '反向竖屏',
+                '5': '反向横屏',
+              }),
             _choice('屏幕常亮', 'keep_light', const {
               '0': '跟随系统',
               '60': '1 分钟',
@@ -231,8 +236,10 @@ class _ReaderMoreConfigEditorState extends State<_ReaderMoreConfigEditor> {
               'day': '日间',
               'night': '夜间',
             }),
-            _flag('正文延伸到状态栏', 'readBodyToLh'),
-            _flag('避开刘海与挖孔', 'paddingDisplayCutouts'),
+            if (!isIOSPlatform) ...[
+              _flag('正文延伸到状态栏', 'readBodyToLh'),
+              _flag('避开刘海与挖孔', 'paddingDisplayCutouts'),
+            ],
             ListTile(
               contentPadding: ReaderPanelStyle.rowPadding,
               title: const Text('翻页与点击区域'),

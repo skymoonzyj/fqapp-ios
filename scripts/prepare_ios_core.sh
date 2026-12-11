@@ -26,4 +26,6 @@ mkdir -p "$ROOT/ios/Frameworks/iphoneos" "$ROOT/ios/Frameworks/iphonesimulator"
 cp "$device" "$ROOT/ios/Frameworks/iphoneos/libfqapi_core.a"
 # Only simulator slices may share a fat archive; device arm64 has a different platform.
 xcrun lipo -create "$sim_arm" "$sim_intel" -output "$ROOT/ios/Frameworks/iphonesimulator/libfqapi_core.a"
-xcrun lipo "$ROOT/ios/Frameworks/iphonesimulator/libfqapi_core.a" -verify_arch arm64 x86_64
+for arch in arm64 x86_64; do
+  xcrun lipo "$ROOT/ios/Frameworks/iphonesimulator/libfqapi_core.a" -verify_arch "$arch"
+done

@@ -10,7 +10,7 @@ iOS 核心以静态库随仓分发，App 版本为 `1.0.207+213`。三份原始 
 | Xcode | CI 26.2 | `/Applications/Xcode_26.2.app/Contents/Developer`，与 macOS CI 一致 |
 | Flutter | **3.50.0** | 与 `pubspec.lock`、Android / Windows / Linux CI 保持一致 |
 | CocoaPods | 1.17.0 | `brew install cocoapods`（系统 Ruby 太旧，别用 gem 装） |
-| 预编译 iOS 核心 | `1.0.207+213` 三份 `.a` | 真机 ARM64；模拟器 ARM64 / x86_64；最低 iOS 15.0 |
+| 预编译 iOS 核心 | `1.0.207+213` 三份 `.a` | 真机 ARM64；模拟器 ARM64 / x86_64；静态库最低 iOS 15.0，本移植版 App 最低 iOS 16.0 |
 
 ## 构建
 
@@ -29,7 +29,7 @@ python3 scripts/smoke_ios_launch.py
 
 ## 没有 Mac 或 iPhone 时
 
-`.github/workflows/ios.yml` 在 PR、master 相关改动和手动触发时使用 `macos-15` 构建，单独上传 `fqapp-ios-unsigned` 与 `ios-validation` artifact，不接入正式或预览发布流程。
+`.github/workflows/ios.yml` 在 PR、main 相关改动和手动触发时使用 `macos-15` 构建，单独上传 `fqapp-ios-unsigned` 与 `ios-validation` artifact，不接入正式或预览发布流程。
 
 模拟器使用同一份源码的完整 App Debug 构建，在 runner 已有 iPhone 模拟器上安装并启动。仅模拟器构建启用 `FQAPP_IOS_SMOKE` 诊断：正常 `ExternalLibrary.process()` / FRB 初始化和真实 `version()` 调用成功、后端健康、主界面 RootShell 挂载并渲染后才报告。脚本核对版本 `fqapi_core 0.1.0`、FRB hash、健康与渲染标记，并保留启动日志、设备信息和主界面截图。IPA 使用普通 Release 构建，不启用该诊断。
 
@@ -38,6 +38,14 @@ python3 scripts/smoke_ios_launch.py
 模拟器启动证据只代表冷启动，不代表搜索、播放、登录、分享或 TTS 交互已经验收；
 锁屏后台音频、来电和蓝牙中断仍需真机。生产上游媒体源、实际声音、登录及分享仍需单独验收；
 原生媒体快照接口仅编译进 Debug，正式 Release 包不包含。
+
+## 从旧版覆盖升级
+
+1. 先在旧版导出书架备份，本地图书与下载内容独立保管。
+2. 新包沿用旧包的签名团队与 Bundle ID，覆盖安装，保留应用容器和钥匙串访问组。
+3. 在已解锁状态打开新版。首次启动会读取旧版密钥，迁移历史记录、书架与下载索引。若密钥或旧库暂时不可读，启动页会保留数据并提供重试。打开已有书籍、检查阅读进度并试播一项离线下载，可核对本机的升级结果。
+
+旧版的画中画依赖 AVPlayerLayer。新版视频使用 media_kit；需要画中画的用户可继续使用[旧版安装包](https://github.com/skymoonzyj/fqapp-ios/releases/tag/ios-v1.0.127-build132)。
 
 ## 签名
 
@@ -48,7 +56,7 @@ cp ios/Flutter/Signing.xcconfig.example ios/Flutter/Signing.xcconfig
 # 把 DEVELOPMENT_TEAM 改成自己的 Team ID；该文件已被 ios/.gitignore 忽略
 ```
 
-只要改 `Signing.xcconfig` 就够了，别在 Xcode 的 Signing 页里再选一次 Team——那样
+保留原安装身份时使用同一个签名团队。若旧安装使用自定义标识，在该文件中设置同一 `FQAPP_BUNDLE_ID`。只要改 `Signing.xcconfig` 就够了，别在 Xcode 的 Signing 页里再选一次 Team——那样
 Xcode 会把 `DEVELOPMENT_TEAM` 写回 `ios/Runner.xcodeproj/project.pbxproj`，让工程文件变脏。
 `CODE_SIGN_STYLE` 仍是 Automatic，Team 由 xcconfig 供值。
 
@@ -69,7 +77,7 @@ BUNDLE_ID=com.fqapp.fqapp IPA=dist/fqapp-1.0.207+213-ios-unsigned.ipa ./your-sig
      - `-Wl,-export_dynamic`，主可执行文件默认不导出全局符号，dlsym 会找不到 Rust 入口；
    - `lib/services/rust_bootstrap_io.dart` 在 iOS 上改用 `ExternalLibrary.process()`（接缝在 `lib/services/backend_transport.dart` 的 `runtimeInitializer`）。
 2. **桌面专用依赖**（`webview_windows` / `smtc_windows` / `window_manager` / `screen_retriever`）不需要条件导入：它们都能在 iOS 上编译，运行时只在 `isWindowsDesktop` 分支调用。
-3. **进程内播放适配**：`IosPlatform` 将播放器通道接到 `DesktopPlatform` 的 `media_kit` 播放器，视频页面使用 `VideoController` 表面。加密音视频经 Rust 的本机会话解密；原生入口通过进程导出符号读取。亮屏锁使用 `wakelock_plus`，不会调用 Windows 系统 API。
+3. **进程内播放适配**：`IosPlatform` 将播放器通道接到 `DesktopPlatform` 的 `media_kit` 播放器，视频页面使用 `VideoController` 表面。加密音视频经 Rust 的本机会话解密；原生入口通过进程导出符号读取。阅读器和播放器共用 iOS 常亮协调器。
 4. **图标与应用名**：`scripts/generate_ios_app_icon.py` 从 `assets/branding/app_icon_source.png` 生成 1024 无 alpha 图标（复用 Android 生成器的「去纸张外框」逻辑），`CFBundleDisplayName` 设为「什锦铺」。
 5. **使用 CocoaPods**：构建前执行 `flutter config --no-enable-swift-package-manager`，与当前 Podfile 和锁文件保持一致。
 6. **文件与网页登录**：TXT/EPUB 和 JSON 导入传入 iOS UTI；文件导出通过系统分享面板，取消不算成功。番茄登录使用 `WKWebView`，成功或取消都结束原登录请求。
@@ -82,7 +90,7 @@ BUNDLE_ID=com.fqapp.fqapp IPA=dist/fqapp-1.0.207+213-ios-unsigned.ipa ./your-sig
 - 视频、音频、系统朗读、文件选择和网页登录的 iOS 适配已接入源码；仍需完成 Mac 签名构建与真机验证，不能以 Windows 宿主检查代替。
 - 画中画和悬浮窗尚未接入。锁屏媒体卡片与控制键已接入；后台音频、锁屏、来电恢复、蓝牙路由和播放器相互接管的实际行为需在 iPhone 上验证。
 - 分享成功返回的是应用临时文件路径；文件是否已存入「文件」或发送到其他应用由用户选择的分享操作决定。
-- 阅读亮度、墨水屏和其他 Android 专有能力继续按平台支持情况降级；LAN 分享与番茄接口兼容性需要单独验证。
+- 本移植版保留了 iOS 原生阅读亮度、常亮与字体导入；LAN 分享与番茄接口兼容性需要单独验证。
 - 免费 Apple ID 签名 7 天过期，过期后 App 闪退，重跑一次自签脚本即可。
 
 ## 与 Android 构建的关系

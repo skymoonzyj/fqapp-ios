@@ -24,6 +24,19 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 
+# Inspected device archives: the fork's 1.0.127 (132) release and upstream
+# 1.0.207 (213) CI artifact. Code is embedded flat under Runner.app/Frameworks.
+LEGACY_FRAMEWORKS = frozenset({
+    'App', 'Flutter', 'connectivity_plus', 'file_selector_ios', 'flutter_secure_storage',
+    'integration_test', 'media_kit_video', 'objective_c', 'package_info_plus',
+    'shared_preferences_foundation', 'sqflite_darwin', 'url_launcher_ios', 'wakelock_plus',
+})
+MEDIA_FRAMEWORKS = LEGACY_FRAMEWORKS | {
+    'Ass', 'Avcodec', 'Avfilter', 'Avformat', 'Avutil', 'Dav1d', 'Freetype', 'Fribidi',
+    'Harfbuzz', 'Mbedcrypto', 'Mbedtls', 'Mbedx509', 'Mpv', 'Png16', 'Swresample',
+    'Swscale', 'Uchardet', 'Xml2', 'media_kit_libs_ios_video',
+}
+
 UTC = timezone.utc
 MESSAGES = {
     'config_invalid': '续签配置无效，请检查本机设置。',
@@ -268,6 +281,30 @@ def verify_source(app, manifest, cfg):
         raise RenewalError('source_invalid') from None
 
 
+def signing_frameworks(app):
+    """Return exactly the embedded code the signer handles for a verified source."""
+    app = Path(app)
+    root = app / 'Frameworks'
+    try:
+        require((app / 'Runner').is_file())
+        entries = sorted(root.iterdir())
+        require({p.stem for p in entries} in (LEGACY_FRAMEWORKS, MEDIA_FRAMEWORKS))
+        for framework in entries:
+            require(framework.suffix == '.framework' and framework.is_dir())
+            with (framework / 'Info.plist').open('rb') as info:
+                require(plistlib.load(info)['CFBundleExecutable'] == framework.stem)
+            require((framework / framework.stem).is_file())
+        # Nested frameworks, extensions, and standalone dylibs would each need
+        # their own signing pass. The two supported archives contain none.
+        for path in app.rglob('*'):
+            if path.suffix == '.framework':
+                require(path.parent == root)
+            require(path.suffix not in ('.appex', '.dylib', '.xpc'))
+    except (OSError, TypeError, ValueError, KeyError, plistlib.InvalidFileException):
+        raise RenewalError('source_invalid') from None
+    return entries
+
+
 def matches_profile(profile, cfg):
     return (profile.get('TeamIdentifier') == [cfg['team_id']] and
             isinstance(profile.get('Entitlements'), dict) and
@@ -484,6 +521,7 @@ class NativeBackend:
         source = Path(cfg['source_app'])
         manifest = read_json(cfg['source_manifest'], 'source_invalid')
         verify_source(source, manifest, cfg)
+        frameworks = signing_frameworks(source)
         if shutil.disk_usage(run).free < 1024 ** 3:
             raise RenewalError('storage_unavailable')
 
@@ -558,10 +596,8 @@ class NativeBackend:
             ent_path.write_bytes(plistlib.dumps(ent))
             ent_path.chmod(0o600)
             shutil.copy2(embedded, app / 'embedded.mobileprovision')
-            frameworks = sorted((app / 'Frameworks').glob('*.framework'))
-            if len(frameworks) != 13:
-                raise RenewalError('source_invalid')
-            for framework in frameworks:
+            for original in frameworks:
+                framework = app / 'Frameworks' / original.name
                 runner.run(['/usr/bin/codesign', '--force', '--sign', cert_sha1,
                             '--timestamp=none', str(framework)], 60, 'signing_failed')
             runner.run(['/usr/bin/codesign', '--force', '--sign', cert_sha1,

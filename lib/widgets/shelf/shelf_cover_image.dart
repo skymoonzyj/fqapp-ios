@@ -1,3 +1,5 @@
+import '../../services/ios_managed_paths.dart';
+
 import 'dart:io';
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -86,7 +88,26 @@ Future<void> precacheShelfCover(
   }
 }
 
-File? _coverFile(String value) {
+@visibleForTesting
+File? bookshelfLocalCoverFile(
+  String value, {
+  required String expectedBookId,
+  IosManagedPaths? managedPaths,
+}) {
+  final paths = managedPaths ?? IosManagedPaths.instance;
+  if (paths.enabled) {
+    if (!RegExp(r'^local_[0-9]+_[a-f0-9]+$').hasMatch(expectedBookId)) {
+      return null;
+    }
+    final path = paths.resolve(
+      value,
+      IosManagedFile.bookCover,
+      requireFile: true,
+    );
+    if (path == null || path.isEmpty) return null;
+    final file = File(path);
+    return file.parent.path.split('/').last == expectedBookId ? file : null;
+  }
   final path = value.toLowerCase().startsWith('file://')
       ? Uri.tryParse(value)?.toFilePath() ?? ''
       : value;
@@ -212,7 +233,7 @@ class ShelfCoverImage extends StatelessWidget {
         errorWidget: (_, _, _) => placeholder,
       );
     } else {
-      final file = _coverFile(value);
+      final file = bookshelfLocalCoverFile(value, expectedBookId: item.id);
       if (file == null) {
         art = placeholder;
       } else if (_isSvgPath(value)) {

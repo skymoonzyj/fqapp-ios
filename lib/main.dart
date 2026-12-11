@@ -65,6 +65,7 @@ import 'services/playback_hotkey_service.dart';
 import 'services/network_proxy_preferences.dart';
 import 'services/digg_store.dart';
 import 'services/legacy_encrypted_hive_migration.dart';
+import 'services/ios_storage_protection.dart';
 import 'services/drama_channel_preferences.dart';
 import 'services/drama_download_store.dart';
 import 'services/drama_downloader.dart';
@@ -219,6 +220,9 @@ Future<void> _initializeLocalData() {
 
 Future<void> _loadLocalData() async {
   await StartupFailure.run(StartupStage.hive, _initializeHive);
+  if (Platform.isIOS) {
+    await StartupFailure.run(StartupStage.hive, IosStorageProtection.configure);
+  }
   await StartupFailure.run(StartupStage.hive, LegacyEncryptedHiveMigration.run);
   // 以下初始化互相独立（各开各的 box / 各读各的配置），串行等只会把
   // 磁盘 I/O 叠加到冷启动里；并行发起，失败语义与串行时一致：必需项
@@ -432,6 +436,28 @@ class _FqAppState extends State<FqApp> {
   final _localDataReady = Completer<void>();
   bool _lastMaterialEink = einkModeNotifier.value;
 
+  AppLifecycleListener? _iosLifecycle;
+
+  @override
+  void initState() {
+    super.initState();
+    if (Platform.isIOS) {
+      _iosLifecycle = AppLifecycleListener(onHide: _saveBeforeSuspension);
+    }
+  }
+
+  void _saveBeforeSuspension() {
+    if (!_localDataReady.isCompleted) return;
+    DramaDownloader.instance.pauseAll();
+    AudioDownloader.instance.pauseAll();
+    // Each playback session owns its own background audio policy.
+    unawaited(
+      FairMemoryService.instance.flushForExit().then((saved) {
+        if (!saved) AppLog.w('lifecycle', '切换后台时部分进度未完成保存');
+      }),
+    );
+  }
+
   Future<void> _initializeData() async {
     await (widget.initializer ?? _initializeLocalData)();
     if (!_localDataReady.isCompleted) _localDataReady.complete();
@@ -447,6 +473,7 @@ class _FqAppState extends State<FqApp> {
 
   @override
   void dispose() {
+    _iosLifecycle?.dispose();
     if (!_localDataReady.isCompleted) _localDataReady.complete();
     BackendService.instance.cancelStartupTimeout();
     _audioRoutes.dispose();

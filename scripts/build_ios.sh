@@ -38,7 +38,11 @@ if [[ "$target" == "all" || "$target" == "device" ]]; then
   trap 'rm -rf "$package"' EXIT
   mkdir "$package/Payload"
   ditto "$app" "$package/Payload/Runner.app"
-  (cd "$package" && zip -qry "$ipa" Payload)
+  # Flutter may emit the AOT module with 0644. Normalize the packaged copy
+  # before calculating the IPA checksum so sideload installers retain +x.
+  chmod 0755 "$package/Payload/Runner.app/Frameworks/App.framework/App"
+  (cd "$package" && zip -qry archive.ipa Payload)
+  mv "$package/archive.ipa" "$ipa"
   (cd dist && shasum -a 256 "$(basename "$ipa")" > "$(basename "$ipa").sha256")
 fi
 

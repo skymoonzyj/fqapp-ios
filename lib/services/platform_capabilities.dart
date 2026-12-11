@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 
 import 'desktop_platform.dart';
 
+bool get supportsReaderHardwarePaging => isAndroidPlatform;
+
 bool get supportsSystemTts => !isWindowsDesktop;
 
 const windowsSystemTtsUnavailableMessage = 'Windows 版暂不支持系统朗读，请使用智能朗读';

@@ -82,5 +82,11 @@ _sessionzip/
 # 项目文档（含研究记录）只保留在本地，不入库不上传。
 /docs/
 
-# 代理执行入口含本地资料路径与内部判据编号，与 docs/ 同样只保留在本地。
-/AGENTS.md
+# Personal Apple signing files and local build products.
+.publish-local/
+*.mobileprovision
+*.p12
+*.xcarchive
+*.ipa
+*.xcuserstate
+**/xcuserdata/

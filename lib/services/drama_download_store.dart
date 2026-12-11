@@ -1,3 +1,6 @@
+import 'ios_storage_protection.dart';
+import 'ios_managed_paths.dart';
+
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -270,7 +273,9 @@ class HiveDramaDownloadStore implements DramaDownloadStore {
   HiveDramaDownloadStore({
     HiveInterface? hive,
     Future<Directory> Function()? directoryResolver,
-  }) : _hive = hive ?? Hive,
+    IosManagedPaths? managedPaths,
+  }) : _managedPaths = managedPaths ?? IosManagedPaths.instance,
+       _hive = hive ?? Hive,
        _dirResolver = directoryResolver;
 
   static final HiveDramaDownloadStore instance = HiveDramaDownloadStore();
@@ -300,6 +305,7 @@ class HiveDramaDownloadStore implements DramaDownloadStore {
     }
   }
 
+  final IosManagedPaths _managedPaths;
   final HiveInterface _hive;
   final Future<Directory> Function()? _dirResolver;
   Directory? _dir;
@@ -328,7 +334,10 @@ class HiveDramaDownloadStore implements DramaDownloadStore {
   }
 
   Future<Box<dynamic>> _openBox() async {
-    final box = await _hive.openBox<dynamic>(_boxName);
+    final box = await IosStorageProtection.afterOpen(
+      _boxName,
+      _hive.openBox<dynamic>(_boxName),
+    );
     await _migrateEmbeddedKeys(box);
     await _migrateQualityHeights(box);
     return box;
@@ -352,7 +361,9 @@ class HiveDramaDownloadStore implements DramaDownloadStore {
       final raw = box.get(key);
       if (raw is! Map) continue;
       final itemId = raw['itemId'];
-      if (itemId is! String || itemId.isEmpty) continue;
+      if (itemId is! String || itemId.isEmpty || key != _episodeKey(itemId)) {
+        continue;
+      }
       liveItems.add(itemId);
       final embedded = raw['keyHex'];
       if (embedded is! String || embedded.isEmpty) continue;
@@ -391,7 +402,10 @@ class HiveDramaDownloadStore implements DramaDownloadStore {
   }
 
   Future<T> _serialize<T>(Future<T> Function(Box<dynamic>) action) {
-    final operation = _writes.then((_) async => action(await _box()));
+    final operation = _writes.then((_) async {
+      await _managedPaths.initialize();
+      return action(await _box());
+    });
     _writes = operation.then<void>(
       (_) {},
       onError: (Object _) {
@@ -445,18 +459,32 @@ class HiveDramaDownloadStore implements DramaDownloadStore {
   Future<void> saveEpisode(CachedEpisode episode) => _serialize((box) async {
     if (episode.seriesId.isEmpty || episode.itemId.isEmpty) return;
     await _requireExistingFile(episode.filePath, episode.bytes);
+    final record = episode.toMap();
+    final reference = _managedPaths.persist(
+      episode.filePath,
+      IosManagedFile.drama,
+    );
+    if (_managedPaths.enabled &&
+        !reference.endsWith('/${episode.itemId}.mp4')) {
+      throw const FormatException('视频文件与剧集不匹配');
+    }
+    record['filePath'] = reference;
     // Key entry first: a crash between the two writes leaves an orphaned
     // key entry (cleaned by the next migration pass), never a key-less
     // record that claims to be playable.
     await box.put(_keyKey(episode.itemId), episode.keyHex);
-    await box.put(_episodeKey(episode.itemId), episode.toMap());
+    await box.put(_episodeKey(episode.itemId), record);
     await box.flush();
     changes.value++;
   });
 
   @override
   Future<bool> isDownloaded(String itemId) => _serialize((box) async {
-    return _isEpisode(box.get(_episodeKey(itemId)));
+    return _readEpisode(
+          box.get(_episodeKey(itemId)),
+          recordKey: _episodeKey(itemId),
+        ) !=
+        null;
   });
 
   @override
@@ -464,7 +492,11 @@ class HiveDramaDownloadStore implements DramaDownloadStore {
     final raw = box.get(_episodeKey(itemId));
     if (!_isEpisode(raw)) return null;
     final keyHex = box.get(_keyKey(itemId));
-    return CachedEpisode.fromMap(raw, keyHex: keyHex is String ? keyHex : '');
+    return _readEpisode(
+      raw,
+      recordKey: _episodeKey(itemId),
+      keyHex: keyHex is String ? keyHex : '',
+    );
   });
 
   @override
@@ -488,11 +520,17 @@ class HiveDramaDownloadStore implements DramaDownloadStore {
   @override
   Future<List<CachedDramaSummary>> dramas() => _serialize((box) async {
     final bySeries = <String, List<CachedEpisode>>{};
-    for (final value in box.values) {
-      if (!_isEpisode(value)) continue;
+    for (final storedKey in box.keys) {
+      final value = box.get(storedKey);
+      if (!_isEpisode(value) ||
+          (_managedPaths.enabled &&
+              storedKey != _episodeKey(value['itemId'] as String))) {
+        continue;
+      }
       final keyHex = box.get(_keyKey(value['itemId'] as String));
-      final episode = CachedEpisode.fromMap(
+      final episode = _readEpisode(
         value,
+        recordKey: storedKey,
         keyHex: keyHex is String ? keyHex : '',
       );
       if (episode == null) continue;
@@ -544,8 +582,13 @@ class HiveDramaDownloadStore implements DramaDownloadStore {
   @override
   Future<int> totalBytes() => _serialize((box) async {
     var bytes = 0;
-    for (final value in box.values) {
-      if (!_isEpisode(value)) continue;
+    for (final storedKey in box.keys) {
+      final value = box.get(storedKey);
+      if (!_isEpisode(value) ||
+          (_managedPaths.enabled &&
+              storedKey != _episodeKey(value['itemId'] as String))) {
+        continue;
+      }
       final size = value['bytes'];
       if (size is num && size.isFinite && size > 0) bytes += size.toInt();
     }
@@ -556,8 +599,10 @@ class HiveDramaDownloadStore implements DramaDownloadStore {
   Future<void> removeEpisode(String itemId) => _serialize((box) async {
     final raw = box.get(_episodeKey(itemId));
     if (_isEpisode(raw)) {
-      // 记录指向的文件随记录删除；路径被篡改时宁可留着文件也不删错。
-      await _deleteOwnedFile(raw['filePath'] as String);
+      final path = _managedPaths.enabled
+          ? _readEpisode(raw, recordKey: _episodeKey(itemId))?.filePath
+          : raw['filePath'] as String;
+      if (path != null) await _deleteOwnedFile(path);
     }
     await box.deleteAll([_episodeKey(itemId), _keyKey(itemId)]);
     // 最后一集删掉后目录再没有集可聚合，管理页永远读不到它；不清掉的话
@@ -576,21 +621,52 @@ class HiveDramaDownloadStore implements DramaDownloadStore {
   @override
   Future<void> removeDrama(String seriesId) => _serialize((box) async {
     if (seriesId.isEmpty) return;
-    final doomed = <String>[
-      'series:$seriesId',
-      for (final value in box.values)
-        if (_isEpisode(value) && value['seriesId'] == seriesId) ...[
-          _episodeKey(value['itemId'] as String),
-          _keyKey(value['itemId'] as String),
-        ],
-    ];
-    for (final value in box.values) {
+    final doomed = <String>['series:$seriesId'];
+    for (final storedKey in box.keys) {
+      final value = box.get(storedKey);
       if (!_isEpisode(value) || value['seriesId'] != seriesId) continue;
-      await _deleteOwnedFile(value['filePath'] as String);
+      if (_managedPaths.enabled) {
+        if (storedKey is! String || !storedKey.startsWith('episode:')) continue;
+        // A corrupt A row must not remove a legitimate B row/key/file.
+        doomed.add(storedKey);
+        if (storedKey != _episodeKey(value['itemId'] as String)) continue;
+      } else {
+        doomed.add(_episodeKey(value['itemId'] as String));
+      }
+      doomed.add(_keyKey(value['itemId'] as String));
+      final path = _managedPaths.enabled
+          ? _readEpisode(value, recordKey: storedKey)?.filePath
+          : value['filePath'] as String;
+      if (path != null) await _deleteOwnedFile(path);
     }
     await box.deleteAll(doomed);
     changes.value++;
   });
+
+  CachedEpisode? _readEpisode(
+    dynamic raw, {
+    required Object? recordKey,
+    String keyHex = '',
+  }) {
+    if (!_isEpisode(raw)) return null;
+    if (_managedPaths.enabled &&
+        recordKey != _episodeKey(raw['itemId'] as String)) {
+      return null;
+    }
+    final path = _managedPaths.resolve(
+      raw['filePath'] as String,
+      IosManagedFile.drama,
+      requireFile: true,
+    );
+    if (path == null ||
+        (_managedPaths.enabled && !path.endsWith('/${raw['itemId']}.mp4'))) {
+      return null;
+    }
+    return CachedEpisode.fromMap(
+      Map<dynamic, dynamic>.from(raw as Map)..['filePath'] = path,
+      keyHex: keyHex,
+    );
+  }
 
   Future<void> _requireExistingFile(String path, int bytes) async {
     final file = File(path);

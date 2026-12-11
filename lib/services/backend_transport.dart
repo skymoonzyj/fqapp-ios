@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show File;
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -9,6 +10,44 @@ import 'app_log.dart';
 import 'core_library_manager.dart';
 import 'rust_bootstrap.dart';
 import 'secure_key_provider.dart';
+
+/// Read the original iOS pool header before allowing first-run key creation.
+Future<void> provisionDevicePoolKey({
+  required String poolPath,
+  required Future<void> Function(Uint8List) provision,
+  SecureKeyProvider? keys,
+  void Function()? checkCurrent,
+}) async {
+  var encrypted = false;
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+    final file = File(poolPath);
+    if (await file.exists()) {
+      final input = await file.open();
+      try {
+        encrypted = String.fromCharCodes(await input.read(7)) == 'FQPOOL1';
+      } finally {
+        await input.close();
+      }
+    }
+  }
+
+  final provider = keys ?? SecureKeyProvider();
+  final key = encrypted
+      ? await provider.readExistingDevicePoolKey()
+      : await provider.devicePoolKey();
+  checkCurrent?.call();
+  final required = encrypted || defaultTargetPlatform == TargetPlatform.linux;
+  if (key == null) {
+    if (required) throw StateError('设备池密钥不可用，已保留原文件。请解锁设备后重试。');
+    return;
+  }
+  try {
+    await provision(key);
+  } catch (_) {
+    if (required) rethrow;
+    // Other platforms retain their first-run behavior when secure storage fails.
+  }
+}
 
 /// One backend response.
 ///
@@ -402,25 +441,12 @@ class RustBackendTransport implements BackendTransport {
                 _publish(shared);
                 return 'running';
               }
-              // P1-2: provision the device-pool encryption key before init, so the
-              // Rust core reads an encrypted pool file on its first load. A null
-              // key (secure storage unavailable) keeps the old plaintext behavior;
-              // a provisioning failure never blocks startup.
-              final poolKey = await SecureKeyProvider().devicePoolKey();
+              await provisionDevicePoolKey(
+                poolPath: poolPath,
+                provision: (key) => rust.setDevicePoolKey(key: key),
+                checkCurrent: checkCurrent,
+              );
               checkCurrent();
-              if (poolKey == null &&
-                  defaultTargetPlatform == TargetPlatform.linux) {
-                throw StateError('Linux 设备池密钥不可用');
-              }
-              if (poolKey != null) {
-                try {
-                  await rust.setDevicePoolKey(key: poolKey);
-                } catch (_) {
-                  if (defaultTargetPlatform == TargetPlatform.linux) rethrow;
-                  // Keep starting: the pool falls back to plaintext + a warning.
-                }
-                checkCurrent();
-              }
               final session = _CoreSession()..participants.add(attempt);
               attempt.session = session;
               _session = session;

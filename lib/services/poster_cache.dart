@@ -29,7 +29,13 @@ class PosterCache extends CacheManager with ImageCacheManager {
   /// Byte budget for the whole store.
   static const maxBytes = 256 << 20;
 
-  static final PosterCache instance = PosterCache.withConfig(
+  static PosterCache get instance => debugInstance ?? _shared;
+
+  // Widget tests can use an isolated cache without a native database plugin.
+  @visibleForTesting
+  static PosterCache? debugInstance;
+
+  static final PosterCache _shared = PosterCache.withConfig(
     Config(
       cacheKey,
       stalePeriod: stalePeriod,

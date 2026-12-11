@@ -1,3 +1,4 @@
+import 'ios_managed_paths.dart';
 import 'platform_channel.dart';
 
 import 'dart:async';
@@ -112,8 +113,12 @@ class ReaderDevice {
   /// flag scoped to the activity, so it clears itself when the reader closes
   /// even if the Dart side never calls this again.
   Future<void> keepScreenOn(bool on) async {
+    if (_closed) return;
     try {
-      await _channel.invokeMethod<void>('keepScreenOn', {'on': on});
+      await _channel.invokeMethod<void>('keepScreenOn', {
+        'session': _session,
+        'on': on,
+      });
     } on MissingPluginException {
       // No Android bridge (desktop): nothing to hold awake.
     } on PlatformException {
@@ -126,7 +131,7 @@ class ReaderDevice {
     required bool bodyToCutout,
     required bool avoidCutout,
   }) async {
-    if (_closed) return;
+    if (_closed || defaultTargetPlatform == TargetPlatform.iOS) return;
     try {
       await _channel.invokeMethod<void>('configureReader', {
         'orientation': orientation,
@@ -252,8 +257,20 @@ class ReaderFonts {
   @visibleForTesting
   static Future<void> Function(String path)? debugLoader;
 
-  static Future<String?> load(String path) async {
+  static Future<String?> load(
+    String path, {
+    IosManagedPaths? managedPaths,
+  }) async {
     if (path.isEmpty) return null;
+    final paths = managedPaths ?? IosManagedPaths.instance;
+    await paths.initialize();
+    final resolved = paths.resolve(
+      path,
+      IosManagedFile.font,
+      requireFile: true,
+    );
+    if (resolved == null) throw const FormatException('字体文件无法读取');
+    path = resolved;
     final pending = _families[path];
     if (pending != null) {
       _touch(path);

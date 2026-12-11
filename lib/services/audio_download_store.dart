@@ -1,6 +1,10 @@
+import 'ios_storage_protection.dart';
+import 'ios_managed_paths.dart';
+
 import 'dart:io';
 
 import 'drama_download_store.dart' show deleteOwnedDownloadFile;
+
 import 'package:flutter/foundation.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:path_provider/path_provider.dart';
@@ -208,7 +212,9 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
   HiveAudioDownloadStore({
     HiveInterface? hive,
     Future<Directory> Function()? directoryResolver,
-  }) : _hive = hive ?? Hive,
+    IosManagedPaths? managedPaths,
+  }) : _managedPaths = managedPaths ?? IosManagedPaths.instance,
+       _hive = hive ?? Hive,
        _dirResolver = directoryResolver;
 
   static final HiveAudioDownloadStore instance = HiveAudioDownloadStore();
@@ -222,6 +228,7 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
   static String _bookKey(String bookId, String toneId) =>
       'book:$bookId|$toneId';
 
+  final IosManagedPaths _managedPaths;
   final HiveInterface _hive;
   final Future<Directory> Function()? _dirResolver;
   Directory? _dir;
@@ -257,10 +264,16 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
     }
   }
 
-  Future<Box<dynamic>> _openBox() => _hive.openBox<dynamic>(_boxName);
+  Future<Box<dynamic>> _openBox() => IosStorageProtection.afterOpen(
+    _boxName,
+    _hive.openBox<dynamic>(_boxName),
+  );
 
   Future<T> _serialize<T>(Future<T> Function(Box<dynamic>) action) {
-    final operation = _writes.then((_) async => action(await _box()));
+    final operation = _writes.then((_) async {
+      await _managedPaths.initialize();
+      return action(await _box());
+    });
     _writes = operation.then<void>(
       (_) {},
       onError: (Object _) {
@@ -302,28 +315,41 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
   });
 
   @override
-  Future<void> saveChapter(CachedAudioChapter chapter) => _serialize((
-    box,
-  ) async {
-    if (chapter.bookId.isEmpty ||
-        chapter.itemId.isEmpty ||
-        chapter.toneId.isEmpty) {
-      return;
-    }
-    await _requireExistingFile(chapter.filePath, chapter.bytes);
-    // 先写密钥：中途崩溃只会留下一条孤立密钥（下次删除/重下覆盖），
-    // 不会出现「记录说有 key 但箱里没有」的不可播记录。
-    await box.put(_keyKey(chapter.itemId, chapter.toneId), chapter.keyHex);
-    await box.put(_chapterKey(chapter.itemId, chapter.toneId), chapter.toMap());
-    await box.flush();
-    changes.value++;
-  });
+  Future<void> saveChapter(CachedAudioChapter chapter) =>
+      _serialize((box) async {
+        if (chapter.bookId.isEmpty ||
+            chapter.itemId.isEmpty ||
+            chapter.toneId.isEmpty) {
+          return;
+        }
+        await _requireExistingFile(chapter.filePath, chapter.bytes);
+        final record = chapter.toMap();
+        final reference = _managedPaths.persist(
+          chapter.filePath,
+          IosManagedFile.audio,
+        );
+        if (_managedPaths.enabled &&
+            !reference.endsWith('/${chapter.itemId}__${chapter.toneId}.m4a')) {
+          throw const FormatException('音频文件与章节不匹配');
+        }
+        record['filePath'] = reference;
+        // 先写密钥：中途崩溃只会留下一条孤立密钥（下次删除/重下覆盖），
+        // 不会出现「记录说有 key 但箱里没有」的不可播记录。
+        await box.put(_keyKey(chapter.itemId, chapter.toneId), chapter.keyHex);
+        await box.put(_chapterKey(chapter.itemId, chapter.toneId), record);
+        await box.flush();
+        changes.value++;
+      });
 
   @override
   Future<bool> isDownloaded(String itemId, {required String toneId}) =>
       _serialize((box) async {
         if (itemId.isEmpty || toneId.isEmpty) return false;
-        return _isChapter(box.get(_chapterKey(itemId, toneId)));
+        return _readChapter(
+              box.get(_chapterKey(itemId, toneId)),
+              recordKey: _chapterKey(itemId, toneId),
+            ) !=
+            null;
       });
 
   @override
@@ -335,8 +361,9 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
     final raw = box.get(_chapterKey(itemId, toneId));
     if (!_isChapter(raw)) return null;
     final keyHex = box.get(_keyKey(itemId, toneId));
-    return CachedAudioChapter.fromMap(
+    return _readChapter(
       raw,
+      recordKey: _chapterKey(itemId, toneId),
       keyHex: keyHex is String ? keyHex : '',
     );
   });
@@ -345,54 +372,85 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
   Future<Set<String>> downloadedIds(String bookId, {required String toneId}) =>
       _serialize((box) async {
         if (bookId.isEmpty || toneId.isEmpty) return <String>{};
-        return <String>{
-          for (final value in box.values)
-            if (_isChapter(value) &&
-                value['bookId'] == bookId &&
-                value['toneId'] == toneId)
-              value['itemId'] as String,
-        };
-      });
-
-  @override
-  Future<void> removeChapter(String itemId, {required String toneId}) =>
-      _serialize((box) async {
-        if (itemId.isEmpty || toneId.isEmpty) return;
-        final raw = box.get(_chapterKey(itemId, toneId));
-        if (_isChapter(raw)) await _deleteOwnedFile(raw['filePath'] as String);
-        await box.deleteAll([
-          _chapterKey(itemId, toneId),
-          _keyKey(itemId, toneId),
-        ]);
-        await box.flush();
-        changes.value++;
-      });
-
-  @override
-  Future<void> removeBook(String bookId, {required String toneId}) =>
-      _serialize((box) async {
-        if (bookId.isEmpty || toneId.isEmpty) return;
-        final doomed = <String>[_bookKey(bookId, toneId)];
-        for (final value in box.values) {
-          if (!_isChapter(value) ||
-              value['bookId'] != bookId ||
-              value['toneId'] != toneId) {
-            continue;
+        final ids = <String>{};
+        for (final storedKey in box.keys) {
+          final value = box.get(storedKey);
+          if (_readChapter(value, recordKey: storedKey) != null &&
+              value['bookId'] == bookId &&
+              value['toneId'] == toneId) {
+            ids.add(value['itemId'] as String);
           }
-          doomed
-            ..add(_chapterKey(value['itemId'] as String, toneId))
-            ..add(_keyKey(value['itemId'] as String, toneId));
-          await _deleteOwnedFile(value['filePath'] as String);
         }
-        await box.deleteAll(doomed);
-        changes.value++;
+        return ids;
       });
+
+  @override
+  Future<void> removeChapter(
+    String itemId, {
+    required String toneId,
+  }) => _serialize((box) async {
+    if (itemId.isEmpty || toneId.isEmpty) return;
+    final raw = box.get(_chapterKey(itemId, toneId));
+    if (_isChapter(raw)) {
+      final path = _managedPaths.enabled
+          ? _readChapter(raw, recordKey: _chapterKey(itemId, toneId))?.filePath
+          : raw['filePath'] as String;
+      if (path != null) await _deleteOwnedFile(path);
+    }
+    await box.deleteAll([_chapterKey(itemId, toneId), _keyKey(itemId, toneId)]);
+    await box.flush();
+    changes.value++;
+  });
+
+  @override
+  Future<void> removeBook(
+    String bookId, {
+    required String toneId,
+  }) => _serialize((box) async {
+    if (bookId.isEmpty || toneId.isEmpty) return;
+    final doomed = <String>[_bookKey(bookId, toneId)];
+    for (final storedKey in box.keys) {
+      final value = box.get(storedKey);
+      if (!_isChapter(value) ||
+          value['bookId'] != bookId ||
+          value['toneId'] != toneId) {
+        continue;
+      }
+      if (_managedPaths.enabled) {
+        if (storedKey is! String || !storedKey.startsWith('chapter:')) continue;
+        // Cleanup a corrupt row by its own key, never by its claimed IDs.
+        doomed.add(storedKey);
+        if (storedKey !=
+            _chapterKey(value['itemId'] as String, value['toneId'] as String)) {
+          continue;
+        }
+      } else {
+        doomed.add(_chapterKey(value['itemId'] as String, toneId));
+      }
+      doomed.add(_keyKey(value['itemId'] as String, toneId));
+      final path = _managedPaths.enabled
+          ? _readChapter(value, recordKey: storedKey)?.filePath
+          : value['filePath'] as String;
+      if (path != null) await _deleteOwnedFile(path);
+    }
+    await box.deleteAll(doomed);
+    changes.value++;
+  });
 
   @override
   Future<int> totalBytes() => _serialize((box) async {
     var bytes = 0;
-    for (final value in box.values) {
-      if (!_isChapter(value)) continue;
+    for (final storedKey in box.keys) {
+      final value = box.get(storedKey);
+      if (!_isChapter(value) ||
+          (_managedPaths.enabled &&
+              storedKey !=
+                  _chapterKey(
+                    value['itemId'] as String,
+                    value['toneId'] as String,
+                  ))) {
+        continue;
+      }
       final size = value['bytes'];
       if (size is num && size.isFinite && size > 0) bytes += size.toInt();
     }
@@ -402,11 +460,13 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
   /// Enumerates the existing chapter records, including orphaned catalogues.
   Future<List<CachedAudioBookSummary>> books() => _serialize((box) async {
     final groups = <(String, String), List<CachedAudioChapter>>{};
-    for (final value in box.values) {
+    for (final storedKey in box.keys) {
+      final value = box.get(storedKey);
       if (!_isChapter(value)) continue;
       final key = box.get(_keyKey(value['itemId'], value['toneId']));
-      final chapter = CachedAudioChapter.fromMap(
+      final chapter = _readChapter(
         value,
+        recordKey: storedKey,
         keyHex: key is String ? key : '',
       );
       if (chapter == null) continue;
@@ -436,6 +496,33 @@ class HiveAudioDownloadStore implements AudioDownloadStore {
         ),
     ];
   });
+
+  CachedAudioChapter? _readChapter(
+    dynamic raw, {
+    required Object? recordKey,
+    String keyHex = '',
+  }) {
+    if (!_isChapter(raw)) return null;
+    if (_managedPaths.enabled &&
+        recordKey !=
+            _chapterKey(raw['itemId'] as String, raw['toneId'] as String)) {
+      return null;
+    }
+    final path = _managedPaths.resolve(
+      raw['filePath'] as String,
+      IosManagedFile.audio,
+      requireFile: true,
+    );
+    if (path == null ||
+        (_managedPaths.enabled &&
+            !path.endsWith('/${raw['itemId']}__${raw['toneId']}.m4a'))) {
+      return null;
+    }
+    return CachedAudioChapter.fromMap(
+      Map<dynamic, dynamic>.from(raw as Map)..['filePath'] = path,
+      keyHex: keyHex,
+    );
+  }
 
   Future<void> _requireExistingFile(String path, int bytes) async {
     final file = File(path);

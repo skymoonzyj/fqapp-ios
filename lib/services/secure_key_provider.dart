@@ -94,8 +94,10 @@ class SecureKeyProvider {
         }
       }
       if (name == hiveBoxKeyName) return null;
-      if (stored != null && defaultTargetPlatform == TargetPlatform.linux) {
-        throw StateError('密钥损坏，拒绝替换现有 Linux 密钥');
+      if (stored != null &&
+          (defaultTargetPlatform == TargetPlatform.linux ||
+              defaultTargetPlatform == TargetPlatform.iOS)) {
+        throw StateError('密钥损坏，请恢复原有密钥后重试');
       }
       final fresh = Uint8List.fromList(Hive.generateSecureKey());
       final write = _storage.write(name, base64Encode(fresh));
@@ -122,6 +124,19 @@ class SecureKeyProvider {
 
   /// Device-pool file key for the P1-2 FRB handoff. Same infrastructure as
   /// the Hive key, separate key material.
+  Future<Uint8List?> readExistingDevicePoolKey() async {
+    // The old file is already protected. Looking up its key must never create
+    // one, and a transient Keychain error must propagate to the retry screen.
+    final read = _storage is MigratingSecureKeyStorage
+        ? _storage.readWithoutImport(devicePoolKeyName)
+        : _storage.read(devicePoolKeyName);
+    final stored = await read.timeout(storageTimeout);
+    if (stored == null) return null;
+    final key = base64Decode(stored);
+    if (key.length != 32) throw StateError('已有的设备池密钥格式错误，已保留原文件');
+    return key;
+  }
+
   Future<Uint8List?> devicePoolKey() => _getKey(devicePoolKeyName);
 
   @visibleForTesting

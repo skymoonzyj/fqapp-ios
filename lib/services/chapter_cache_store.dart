@@ -1,3 +1,5 @@
+import 'ios_storage_protection.dart';
+
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -215,9 +217,8 @@ class ChapterCacheStore implements ChapterCache {
     const limit = Duration(seconds: 10);
     Future<void> pending;
     do {
-      await Future.wait(
-        _wordCountFlushes.values.toList(),
-      ).timeout(limit, onTimeout: () => throw StateError('stuck: flushes'));
+      await Future.wait(_wordCountFlushes.values.toList())
+          .timeout(limit, onTimeout: () => throw StateError('stuck: flushes'));
       pending = _writes;
       await pending.timeout(
         limit,
@@ -248,10 +249,13 @@ class ChapterCacheStore implements ChapterCache {
     // opened. Migration only reads book records from the old box lazily, so it
     // never loads the 200 MB chapter payload into the UI isolate.
     await _catalogBox();
-    final box = await (_opening ??= _hive.openBox<dynamic>(
+    final box = await (_opening ??= IosStorageProtection.afterOpen(
       _boxName,
-      compactionStrategy: (entries, deleted) =>
-          deleted >= 50 && deleted > entries ~/ 2,
+      _hive.openBox<dynamic>(
+        _boxName,
+        compactionStrategy: (entries, deleted) =>
+            deleted >= 50 && deleted > entries ~/ 2,
+      ),
     ));
     if (box.isOpen) return box;
     _opening = null;

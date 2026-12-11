@@ -13,7 +13,7 @@ on:
         type: string
   workflow_dispatch:
   push:
-    branches: [master]
+    branches: [main]
     paths: &ios_paths
       - 'lib/**'
       - 'ios/**'
@@ -21,6 +21,9 @@ on:
       - 'third_party/**'
       - 'prebuilt/core/**'
       - 'pubspec.*'
+      - 'test/ios_*'
+      - 'test/legacy_encrypted_hive_migration_test.dart'
+      - 'test/secure_key_migration_test.dart'
       - 'scripts/*ios*'
       - 'scripts/prepare_core.cjs'
       - '.github/workflows/ios.yml'
@@ -62,7 +65,7 @@ jobs:
           flutter pub get --enforce-lockfile
       - name: Build unsigned device IPA
         env:
-          FQAPP_BUILD_CHANNEL: ${{ inputs.build_channel || (github.ref_type == 'tag' && 'release') || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'preview') || 'ci' }}
+          FQAPP_BUILD_CHANNEL: ${{ inputs.build_channel || (github.ref_type == 'tag' && 'release') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'preview') || 'ci' }}
         run: |
           set -o pipefail
           mkdir -p build/validation/ios
@@ -114,9 +117,12 @@ jobs:
         run: |
           flutter config --no-enable-swift-package-manager
           flutter pub get --enforce-lockfile
+      - name: Verify iOS upgrade compatibility
+        run: |
+          flutter test --no-pub test/ios_managed_paths_test.dart test/ios_persistent_paths_test.dart test/ios_storage_bootstrap_test.dart test/legacy_encrypted_hive_migration_test.dart test/secure_key_migration_test.dart
       - name: Build simulator App
         env:
-          FQAPP_BUILD_CHANNEL: ${{ inputs.build_channel || (github.ref_type == 'tag' && 'release') || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'preview') || 'ci' }}
+          FQAPP_BUILD_CHANNEL: ${{ inputs.build_channel || (github.ref_type == 'tag' && 'release') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'preview') || 'ci' }}
         run: |
           set -o pipefail
           mkdir -p build/validation/ios

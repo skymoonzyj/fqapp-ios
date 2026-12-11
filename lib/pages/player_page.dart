@@ -281,7 +281,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // 小米公平运行内存：KILL 广播到达时刷一次播放进度，避免被杀丢进度。
     _unregisterFairMemoryFlush = FairMemoryService.instance
         .registerFlushHandler(_persistProgress);
-    if (!isWindowsDesktop) {
+    if (!NativePlayer.managesPlaybackAwake) {
       unawaited(
         NativePlayer.setKeepScreenOn(true).catchError((
           Object error,
@@ -414,7 +414,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     );
     _unregisterFairMemoryFlush?.call();
     _unregisterFairMemoryFlush = null;
-    if (!isWindowsDesktop) {
+    if (!NativePlayer.managesPlaybackAwake) {
       unawaited(
         NativePlayer.setKeepScreenOn(false).catchError((
           Object error,

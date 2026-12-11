@@ -34,8 +34,10 @@ class MigratingSecureKeyStorage implements SecureKeyStorage {
     try {
       legacyValue = await legacy.read(key);
     } catch (_) {
-      // Distinguish "legacy says nothing" from "legacy is broken": both land
-      // here as no value, and the primary error below decides the outcome.
+      // A locked legacy Keychain may still hold the only copy after upgrade.
+      // Propagate the failure so the caller cannot create a replacement key.
+      if (primaryError != null) throw primaryError;
+      rethrow;
     }
     if (legacyValue == null) {
       if (primaryError != null) throw primaryError;

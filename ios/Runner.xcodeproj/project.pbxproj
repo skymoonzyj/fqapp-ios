@@ -8,10 +8,23 @@
 
 /* Begin PBXBuildFile section */
 		1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */ = {isa = PBXBuildFile; fileRef = 1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */; };
+		6EBE16AA1B20AAA26ED7503F /* ReaderSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B284C5043D6D9A41243EBA3 /* ReaderSessionTests.swift */; };
+		D17E45A86F0D9C152AB764DA /* DiagnosticsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BF00FF5A1C2EC956963C3BB /* DiagnosticsTests.swift */; };
+		E01410B5FFD299740334A60F /* FanqieAccountTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDC37C845CFA277690CBD0B2 /* FanqieAccountTests.swift */; };
 		331C808B294A63AB00263BE5 /* RunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 331C807B294A618700263BE5 /* RunnerTests.swift */; };
 		3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */ = {isa = PBXBuildFile; fileRef = 3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */; };
 		51919897D0A5792022F3EFE7 /* Pods_Runner.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 639673C191217775DAEDEBBD /* Pods_Runner.framework */; };
 		74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74858FAE1ED2DC5600515810 /* AppDelegate.swift */; };
+		CC64425C1140D68DB38AE7D5 /* ReaderPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B48E4DF4F095816609D605F3 /* ReaderPlugin.swift */; };
+		F17E15A0DC5B63C83C4FE0CF /* ReaderSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C591C08BD2E384617F82F9D /* ReaderSession.swift */; };
+		EB4C89C1B46CD37C905DACD3 /* FontImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E407C43B57B946BEBE50FDE7 /* FontImporter.swift */; };
+		5FBCD49A1B4F477E266777D0 /* DocumentCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90F051D49021AC67F612199E /* DocumentCoordinator.swift */; };
+		893EC657806429A320D058D4 /* MemoryPressurePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2C971734E87A6A73C29ED16 /* MemoryPressurePlugin.swift */; };
+		77120D5F9C9F658BDD7FB832 /* StorageProtectionPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = B97E3BB86932CBCDE516D70B /* StorageProtectionPolicy.swift */; };
+		398CA898C043D7525C53B475 /* AwakeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC3124E037F7022E783BFC52 /* AwakeCoordinator.swift */; };
+		645733CC404F157A540D3274 /* AccountCookieStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 390510F66B7D4104E32E400D /* AccountCookieStore.swift */; };
+		0BACE436CE351C9ADF8E45D2 /* FanqieAccountPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB4D64CD89B00A4FFDB3CFB5 /* FanqieAccountPlugin.swift */; };
+		DE8DFB24E37E63C2076012A7 /* FanqieLoginController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3C5A8B6857743EE5A788CBC /* FanqieLoginController.swift */; };
 		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
@@ -46,6 +59,9 @@
 		0D9A81944B1AD20B47662523 /* Pods-Runner.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.debug.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.debug.xcconfig"; sourceTree = "<group>"; };
 		1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GeneratedPluginRegistrant.h; sourceTree = "<group>"; };
 		1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = GeneratedPluginRegistrant.m; sourceTree = "<group>"; };
+		5B284C5043D6D9A41243EBA3 /* ReaderSessionTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ReaderSessionTests.swift; path = ReaderSessionTests.swift; sourceTree = "<group>"; };
+		1BF00FF5A1C2EC956963C3BB /* DiagnosticsTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DiagnosticsTests.swift; path = DiagnosticsTests.swift; sourceTree = "<group>"; };
+		CDC37C845CFA277690CBD0B2 /* FanqieAccountTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = FanqieAccountTests.swift; path = FanqieAccountTests.swift; sourceTree = "<group>"; };
 		331C807B294A618700263BE5 /* RunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnerTests.swift; sourceTree = "<group>"; };
 		331C8081294A63A400263BE5 /* RunnerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RunnerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; name = AppFrameworkInfo.plist; path = Flutter/AppFrameworkInfo.plist; sourceTree = "<group>"; };
@@ -53,7 +69,18 @@
 		73E4994A3D689D4B11A85C8D /* Pods-RunnerTests.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.debug.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.debug.xcconfig"; sourceTree = "<group>"; };
 		74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Runner-Bridging-Header.h"; sourceTree = "<group>"; };
 		74858FAE1ED2DC5600515810 /* AppDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		B48E4DF4F095816609D605F3 /* ReaderPlugin.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ReaderPlugin.swift; path = Reader/ReaderPlugin.swift; sourceTree = "<group>"; };
+		0C591C08BD2E384617F82F9D /* ReaderSession.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ReaderSession.swift; path = Reader/ReaderSession.swift; sourceTree = "<group>"; };
+		E407C43B57B946BEBE50FDE7 /* FontImporter.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = FontImporter.swift; path = Files/FontImporter.swift; sourceTree = "<group>"; };
+		90F051D49021AC67F612199E /* DocumentCoordinator.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DocumentCoordinator.swift; path = Files/DocumentCoordinator.swift; sourceTree = "<group>"; };
+		B2C971734E87A6A73C29ED16 /* MemoryPressurePlugin.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MemoryPressurePlugin.swift; path = Diagnostics/MemoryPressurePlugin.swift; sourceTree = "<group>"; };
+		B97E3BB86932CBCDE516D70B /* StorageProtectionPolicy.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StorageProtectionPolicy.swift; path = Diagnostics/StorageProtectionPolicy.swift; sourceTree = "<group>"; };
+		FC3124E037F7022E783BFC52 /* AwakeCoordinator.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AwakeCoordinator.swift; path = Platform/AwakeCoordinator.swift; sourceTree = "<group>"; };
+		390510F66B7D4104E32E400D /* AccountCookieStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AccountCookieStore.swift; path = Account/AccountCookieStore.swift; sourceTree = "<group>"; };
+		EB4D64CD89B00A4FFDB3CFB5 /* FanqieAccountPlugin.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = FanqieAccountPlugin.swift; path = Account/FanqieAccountPlugin.swift; sourceTree = "<group>"; };
+		E3C5A8B6857743EE5A788CBC /* FanqieLoginController.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = FanqieLoginController.swift; path = Account/FanqieLoginController.swift; sourceTree = "<group>"; };
 		7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
+		100B37BD11C9729E4A23E318 /* Profile.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = Profile.xcconfig; path = Flutter/Profile.xcconfig; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
@@ -101,6 +128,9 @@
 		331C8082294A63A400263BE5 /* RunnerTests */ = {
 			isa = PBXGroup;
 			children = (
+				5B284C5043D6D9A41243EBA3 /* ReaderSessionTests.swift */,
+				1BF00FF5A1C2EC956963C3BB /* DiagnosticsTests.swift */,
+				CDC37C845CFA277690CBD0B2 /* FanqieAccountTests.swift */,
 				331C807B294A618700263BE5 /* RunnerTests.swift */,
 			);
 			path = RunnerTests;
@@ -125,6 +155,7 @@
 			children = (
 				3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */,
 				9740EEB21CF90195004384FC /* Debug.xcconfig */,
+				100B37BD11C9729E4A23E318 /* Profile.xcconfig */,
 				7AFA3C8E1D35360C0083082E /* Release.xcconfig */,
 				9740EEB31CF90195004384FC /* Generated.xcconfig */,
 			);
@@ -162,6 +193,16 @@
 				1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */,
 				1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */,
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
+				B48E4DF4F095816609D605F3 /* ReaderPlugin.swift */,
+				0C591C08BD2E384617F82F9D /* ReaderSession.swift */,
+				E407C43B57B946BEBE50FDE7 /* FontImporter.swift */,
+				90F051D49021AC67F612199E /* DocumentCoordinator.swift */,
+				B2C971734E87A6A73C29ED16 /* MemoryPressurePlugin.swift */,
+				B97E3BB86932CBCDE516D70B /* StorageProtectionPolicy.swift */,
+				FC3124E037F7022E783BFC52 /* AwakeCoordinator.swift */,
+				390510F66B7D4104E32E400D /* AccountCookieStore.swift */,
+				EB4D64CD89B00A4FFDB3CFB5 /* FanqieAccountPlugin.swift */,
+				E3C5A8B6857743EE5A788CBC /* FanqieLoginController.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 			);
@@ -372,6 +413,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				6EBE16AA1B20AAA26ED7503F /* ReaderSessionTests.swift in Sources */,
+				D17E45A86F0D9C152AB764DA /* DiagnosticsTests.swift in Sources */,
+				E01410B5FFD299740334A60F /* FanqieAccountTests.swift in Sources */,
 				331C808B294A63AB00263BE5 /* RunnerTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -382,6 +426,16 @@
 			files = (
 				74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */,
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
+				CC64425C1140D68DB38AE7D5 /* ReaderPlugin.swift in Sources */,
+				F17E15A0DC5B63C83C4FE0CF /* ReaderSession.swift in Sources */,
+				EB4C89C1B46CD37C905DACD3 /* FontImporter.swift in Sources */,
+				5FBCD49A1B4F477E266777D0 /* DocumentCoordinator.swift in Sources */,
+				893EC657806429A320D058D4 /* MemoryPressurePlugin.swift in Sources */,
+				77120D5F9C9F658BDD7FB832 /* StorageProtectionPolicy.swift in Sources */,
+				398CA898C043D7525C53B475 /* AwakeCoordinator.swift in Sources */,
+				645733CC404F157A540D3274 /* AccountCookieStore.swift in Sources */,
+				0BACE436CE351C9ADF8E45D2 /* FanqieAccountPlugin.swift in Sources */,
+				DE8DFB24E37E63C2076012A7 /* FanqieLoginController.swift in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -459,7 +513,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				SDKROOT = iphoneos;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -471,7 +525,7 @@
 		};
 		249021D4217E4FDB00AE95B9 /* Profile */ = {
 			isa = XCBuildConfiguration;
-			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
+			baseConfigurationReference = 100B37BD11C9729E4A23E318 /* Profile.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
@@ -482,7 +536,9 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.fqapp.fqapp;
+				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]" = "Runner/Runner-Simulator.entitlements";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(FQAPP_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
@@ -589,7 +645,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MTL_ENABLE_DEBUG_INFO = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
@@ -641,7 +697,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				SDKROOT = iphoneos;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -666,7 +722,9 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.fqapp.fqapp;
+				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]" = "Runner/Runner-Simulator.entitlements";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(FQAPP_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -688,7 +746,9 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.fqapp.fqapp;
+				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]" = "Runner/Runner-Simulator.entitlements";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(FQAPP_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
