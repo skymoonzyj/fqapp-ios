@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,14 +10,19 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/models/playlet_comment.dart';
+import 'package:fqapp/pages/drama_download_sheet.dart';
 import 'package:fqapp/pages/drama_page.dart';
 import 'package:fqapp/pages/home_provider.dart';
 import 'package:fqapp/pages/player_page.dart';
 import 'package:fqapp/services/api_client.dart';
+import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/digg_store.dart';
+import 'package:fqapp/services/drama_channel_preferences.dart';
 import 'package:fqapp/services/drama_mute_preferences.dart';
+import 'package:fqapp/services/player_panel_preferences.dart';
 import 'package:fqapp/services/player_preferences.dart';
 import 'package:fqapp/services/shelf_store.dart';
+import 'package:fqapp/services/shell_visibility.dart';
 import 'package:fqapp/services/swipe_guide_store.dart';
 import 'package:fqapp/widgets/player/playlet_danmaku_layer.dart';
 
@@ -66,8 +71,14 @@ class _Session {
   /// 条目简介文案（官方信息槽的「第1集丨…」回落行）。
   String itemIntro = '';
 
+  /// 应用主题（深色适配用例显式传入；缺省走 MaterialApp 默认浅色）。
+  ThemeData? theme;
+
   /// 内容回包附带的多档流名（官方清晰度行的数据源；空 = 单流，行隐藏）。
   List<String> variantNames = [];
+
+  /// 每部剧的目录集数（缺省单集）。续播到第 N 集的用例调大它。
+  int episodeCount = 1;
 
   /// The two notifiers the page's providers resolve to; kept as fields so a
   /// test can re-load the feed without a gesture.
@@ -100,13 +111,17 @@ class _Session {
       dramaProvider.overrideWith(() => drama),
     ],
     child: MaterialApp(
+      theme: theme,
       home: TickerMode(
         enabled: tickerEnabled,
         child: DramaPage(
           directoryLoader: (id, tab) async {
             directoryCalls.add('$id:$tab');
             return [
-              [Chapter(itemId: '$id-1', title: '第 1 集', volumeName: '剧集')],
+              [
+                for (var n = 1; n <= episodeCount; n++)
+                  Chapter(itemId: '$id-$n', title: '第 $n 集', volumeName: '剧集'),
+              ],
             ];
           },
           contentLoader: (itemId, tab) async {
@@ -156,17 +171,6 @@ Future<void> _flush(WidgetTester tester) async {
   await tester.pump(const Duration(milliseconds: 16));
 }
 
-Future<void> _tapMoreAction(WidgetTester tester, String key) async {
-  // The keyed SizedBox is layout only; target the action's pointer receiver.
-  final action = find.ancestor(
-    of: find.byKey(ValueKey(key)),
-    matching: find.byType(InkWell),
-  );
-  expect(action, findsOneWidget);
-  expect(action.hitTestable(), findsOneWidget);
-  await tester.tap(action);
-}
-
 Future<void> _mount(WidgetTester tester, _Session session) async {
   await tester.binding.setSurfaceSize(const Size(360, 800));
   tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -197,6 +201,11 @@ void main() {
   // has to exist before the first build.
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
+    // shellVisibleTab 是进程级单例：别的用例 pump 过壳层会残留一个下标，
+    // 本页再直接 pump 单个页面时会被判成「隐藏」而不自动起播。每个用例开头复位。
+    resetShellVisibility();
+    // 频道选择是进程级静态态：别的用例切过频道会带进本页的冷启动恢复。
+    DramaChannelPreferences.reset();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           const MethodChannel('fqapp/native_player'),
@@ -273,7 +282,7 @@ void main() {
   testWidgets('inactive keeps the feed playing, hidden pauses it', (
     tester,
   ) async {
-    final session = _Session();
+    final session = _Session()..episodeCount = 3;
     await _mount(tester, session);
     final player = session.players.single;
     expect(player.isPlaying, isTrue);
@@ -283,6 +292,13 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     await _flush(tester);
     expect(player.isPlaying, isFalse);
+    player.emitCompleted();
+    await _flush(tester);
+    expect(
+      session.players,
+      hasLength(1),
+      reason: 'a completion while hidden must not advance playback',
+    );
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await _flush(tester);
     expect(player.isPlaying, isTrue);
@@ -626,7 +642,10 @@ void main() {
     await _mount(tester, session);
     final player = session.players.single;
 
-    await tester.pumpWidget(session.app(tickerEnabled: false));
+    // 可见性由壳层的 shellVisibleTab 广播（DramaPage 默认 shellIndex=1），
+    // 不再靠 TickerMode 翻转——后者会让整页 didChangeDependencies → 重建。
+    // 广播一个别的下标 = 本页被壳层切走。
+    shellVisibleTab.value = 0;
     await _flush(tester);
 
     expect(player.calls, contains('pause'));
@@ -634,7 +653,8 @@ void main() {
     expect(player.disposed, isFalse);
     expect(session.players, hasLength(1));
 
-    await tester.pumpWidget(session.app());
+    // 切回本页下标：恢复播放，同样不重建播放器。
+    shellVisibleTab.value = 1;
     await _flush(tester);
     expect(player.isPlaying, isTrue);
     expect(session.players, hasLength(1));
@@ -642,10 +662,13 @@ void main() {
   });
 
   testWidgets('看剧海报格不在背后起播，切回推荐才重新播放', (tester) async {
+    addTearDown(() => dramaLightPageNotifier.value = false);
     final session = _Session();
     await _mount(tester, session);
     final feedPlayer = session.players.single;
     expect(feedPlayer.isPlaying, isTrue);
+    // 推荐是视频流：壳层 dock 保持深色玻璃。
+    expect(dramaLightPageNotifier.value, isFalse);
 
     final historyWrite = Completer<void>();
     session.store.writeGate = historyWrite;
@@ -653,6 +676,8 @@ void main() {
     await _flush(tester);
     await _flush(tester);
 
+    // 看剧是浅色页：壳层 dock / 系统导航栏要跟着换回浅色。
+    expect(dramaLightPageNotifier.value, isTrue);
     expect(find.byKey(const Key('drama_episode_grid')), findsOneWidget);
     expect(find.byType(Texture), findsNothing);
     expect(feedPlayer.isPlaying, isFalse);
@@ -662,7 +687,16 @@ void main() {
     historyWrite.complete();
     await _flush(tester);
     await tester.tap(find.text('推荐'));
-    await _flush(tester);
+    // 切回推荐会触发横向 pager 的 260ms 到位动画，_channelScrolling 要等动画
+    // 结束的 ScrollEnd 才放行起播；单帧 _flush 只推进 ~16ms 等不到。把这段动画
+    // 时间逐帧泵过去（与真机「点选频道后最多 260ms 才恢复内联播放」一致），
+    // 并 flush 让新剧内容异步落地；到位并新建播放器即停。
+    await tester.pump();
+    for (var i = 0; i < 8 && session.players.length < 2; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+      await _flush(tester);
+    }
+    expect(dramaLightPageNotifier.value, isFalse);
     expect(session.players, hasLength(2));
     expect(session.players.last.isPlaying, isTrue);
     expect(tester.takeException(), isNull);
@@ -768,20 +802,23 @@ void main() {
     // 浅色支没有取消行（官方 aae 布局同款）。
     expect(find.text('取消'), findsNothing);
 
-    // 选 1.25x：药丸点击立即回传（官方 jj3/i.e 语义），feed 播放器生效并
-    // 写入全局速率配置（全页播放页读同一份）。面板退场动画跨帧推进。
-    // 官方 6 档 + 1x 带「（默认）」，药丸轨道需要横向滚动，先滚到目标档再点。
-    await tester.ensureVisible(
-      find.byKey(const ValueKey('player-more-light-rate-1.25')),
-    );
-    await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('player-more-light-rate-1.25')));
+    // 选 1.25x：面板的「倍速」入口行先收起面板，再级联开档位弹层，选中
+    // 即落地并写入全局速率配置（全页播放页读同一份）。
+    await tester.tap(find.text('倍速'));
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump(const Duration(milliseconds: 300));
     await _flush(tester);
     await tester.pump(const Duration(milliseconds: 600));
     await _flush(tester);
     expect(find.byKey(const ValueKey('player-more-light-panel')), findsNothing);
+    expect(find.byKey(const ValueKey('player-rate-sheet')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('player-rate-sheet-2')));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 300));
+    await _flush(tester);
+    await tester.pump(const Duration(milliseconds: 600));
+    await _flush(tester);
+    expect(find.byKey(const ValueKey('player-rate-sheet')), findsNothing);
     expect(session.players.single.calls, contains('rate:1.25'));
     expect(await PlayerPreferences.loadPlaybackRate(), 1.25);
     // 面板选速不是快进：速率≠1 也不出现「2倍速快进中」。
@@ -800,6 +837,31 @@ void main() {
     await _flush(tester);
     expect(session.players.single.calls, contains('rate:1.25'));
     expect(find.byKey(const Key('drama_rate_hint')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('深色主题下 feed 更多面板底跟着翻深', (tester) async {
+    // 浅色支面板的内容按 Theme 亮度翻白（PlayletMorePanelLight），弹层底
+    // 不跟着翻就是 #FAFAFA 底配白字。
+    SharedPreferences.setMockInitialValues({});
+    final session = _Session(hasFirstFrame: true)
+      ..theme = AppTheme.createTheme(Brightness.dark);
+    await _mount(tester, session);
+    session.players.single.emitDuration(const Duration(minutes: 2));
+    await _flush(tester);
+    await tester.longPress(find.byKey(const Key('drama_card_gestures')));
+    await tester.pump(const Duration(milliseconds: 300));
+    await _flush(tester);
+    expect(
+      find.byKey(const ValueKey('player-more-light-panel')),
+      findsOneWidget,
+    );
+    final sheet = tester.widget<BottomSheet>(find.byType(BottomSheet));
+    expect(sheet.backgroundColor, const Color(0xFF1C1C1C));
+    expect(
+      tester.widget<Text>(find.text('倍速')).style?.color,
+      const Color(0xCCFFFFFF),
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -873,6 +935,8 @@ void main() {
     // store 是进程级单例，前面用例已把 `_loaded` 置位；不 reset 就读不到
     // 这份 mock 初值（整文件跑挂、单跑过的根因）。
     DramaMutePreferences.instance.resetForTest();
+    PlayerPanelPreferences.resetVolumeForTesting();
+    addTearDown(PlayerPanelPreferences.resetVolumeForTesting);
     final session = _Session(hasFirstFrame: true);
     await _mount(tester, session);
     await _flush(tester);
@@ -882,7 +946,8 @@ void main() {
 
     await tester.tap(find.byKey(const Key('drama_mute_hint')));
     await _flush(tester);
-    expect(session.players.single.calls, contains('volume:1.0'));
+    // 从未选过音量：解除静音落在 50%，不跳到系统满音量。
+    expect(session.players.single.calls, contains('volume:0.5'));
     expect(find.byKey(const Key('drama_mute_hint')), findsNothing);
     expect(find.text('已开启声音'), findsOneWidget);
     expect(tester.takeException(), isNull);
@@ -902,11 +967,18 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     await _flush(tester);
     expect(find.text('清晰度'), findsOneWidget);
+    // 档位不再内联铺开：点入口行才开档位弹层。
+    expect(find.text('540P'), findsNothing);
+    await tester.tap(find.text('清晰度'));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 300));
+    await _flush(tester);
+    expect(find.byKey(const ValueKey('player-quality-sheet')), findsOneWidget);
     expect(find.text('1080P'), findsOneWidget);
     expect(find.text('540P'), findsOneWidget);
 
     // 选 1080P（官方 bgw）：Toast 立即出，不等换流完成。
-    await tester.tap(find.byKey(const ValueKey('player-more-light-quality-0')));
+    await tester.tap(find.byKey(const ValueKey('player-quality-sheet-0')));
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.text('清晰度已成功切换至1080P'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 400));
@@ -914,7 +986,7 @@ void main() {
     await _flush(tester);
     await tester.pump(const Duration(milliseconds: 600));
     await _flush(tester);
-    expect(find.byKey(const ValueKey('player-more-light-panel')), findsNothing);
+    expect(find.byKey(const ValueKey('player-quality-sheet')), findsNothing);
     // 旧解码器销毁（换档不是入池），新解码器按所选档重建并回跳 30s。
     expect(session.players, hasLength(2));
     expect(session.players.first.calls, contains('dispose'));
@@ -957,7 +1029,7 @@ void main() {
     await tester.longPress(find.byKey(const Key('drama_card_gestures')));
     await tester.pump(const Duration(milliseconds: 300));
     await _flush(tester);
-    await _tapMoreAction(tester, 'player-more-light-clear');
+    await tester.tap(find.byKey(const ValueKey('player-more-light-clear-row')));
     await tester.pump(const Duration(milliseconds: 400));
     await _flush(tester);
     // 面板退出与清屏重排的动画有重叠窗口，多泵一程让它走完。
@@ -972,7 +1044,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     await _flush(tester);
     expect(find.text('退出清屏'), findsOneWidget);
-    await _tapMoreAction(tester, 'player-more-light-clear');
+    await tester.tap(find.byKey(const ValueKey('player-more-light-clear-row')));
     await tester.pump(const Duration(milliseconds: 300));
     await _flush(tester);
     expect(find.byKey(const Key('drama_seek_bar')), findsOneWidget);
@@ -1039,7 +1111,9 @@ void main() {
     await tester.longPress(find.byKey(const Key('drama_card_gestures')));
     await tester.pump(const Duration(milliseconds: 300));
     await _flush(tester);
-    await _tapMoreAction(tester, 'player-more-light-listen');
+    await tester.tap(
+      find.byKey(const ValueKey('player-more-light-listen-row')),
+    );
     await tester.pump(const Duration(milliseconds: 400));
     await _flush(tester);
     // 听书页有自己的播放器：feed 解码器先进 destroy（不是入池）。
@@ -1075,7 +1149,9 @@ void main() {
     await tester.longPress(find.byKey(const Key('drama_card_gestures')));
     await tester.pump(const Duration(milliseconds: 300));
     await _flush(tester);
-    await _tapMoreAction(tester, 'player-more-light-download');
+    await tester.tap(
+      find.byKey(const ValueKey('player-more-light-download-row')),
+    );
     await tester.pump(const Duration(milliseconds: 400));
     await _flush(tester);
     // 面板退出与下载弹窗进入的动画有重叠窗口，退出动画在弹窗入场后收尾。
@@ -1083,6 +1159,39 @@ void main() {
     await _flush(tester);
     expect(find.byKey(const ValueKey('player-more-light-panel')), findsNothing);
     expect(find.byKey(const ValueKey('download-sheet')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('feed 下载弹窗从续播的那集算起，并带上本集真实画质', (tester) async {
+    // 回归：feed 入口曾不传 currentIndex/qualities，「往后N集」从第 1 集
+    // 算、默认分组停在第一组、画质只剩预设档位（播放页入口是对的）。
+    SharedPreferences.setMockInitialValues({});
+    final session = _Session(hasFirstFrame: true)
+      ..episodeCount = 3
+      ..variantNames = ['1080P', '540P'];
+    // 内存仓库对任何剧都回这条记录：按集序号续播到第 3 集。
+    session.store.entry = {'episode': 2};
+    await _mount(tester, session);
+    session.players.single.emitDuration(const Duration(minutes: 2));
+    await _flush(tester);
+    expect(session.contentCalls.first, contains('-3:'));
+
+    await tester.longPress(find.byKey(const Key('drama_card_gestures')));
+    await tester.pump(const Duration(milliseconds: 300));
+    await _flush(tester);
+    await tester.tap(
+      find.byKey(const ValueKey('player-more-light-download-row')),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await _flush(tester);
+    await tester.pump(const Duration(milliseconds: 400));
+    await _flush(tester);
+
+    final sheet = tester.widget<DramaDownloadSheet>(
+      find.byType(DramaDownloadSheet),
+    );
+    expect(sheet.currentIndex, 2);
+    expect(sheet.qualities.map((variant) => variant.name), ['1080P', '540P']);
     expect(tester.takeException(), isNull);
   });
 

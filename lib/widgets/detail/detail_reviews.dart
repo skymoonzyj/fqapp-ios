@@ -1,26 +1,34 @@
-import 'dart:async';
-
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
+import 'package:material_ui/material_ui.dart';
 
-import '../../services/poster_cache.dart';
 import '../../models/book_comment.dart';
 import '../../models/book_detail.dart';
-import '../../models/comment_reply.dart';
-import '../comment_images.dart';
+import '../../services/poster_cache.dart';
+import '../app_ui/app_ui_scope.dart';
+import '../author_liked_badge.dart';
+import '../comment_emoji.dart';
+import '../copyable_text.dart';
 import '../home/home_design.dart';
-import 'detail_sections.dart';
+import '../home/home_shelf.dart';
+import '../settings/settings_widgets.dart';
+import '../wenku/wenku_ui.dart';
+import 'detail_comment_tile.dart';
+import 'detail_states.dart';
 
-/// Loads the replies to one review.
+export 'detail_comment_tile.dart' show DetailCommentTile, ReviewReplyLoader;
+
+/// Review block: the `书评` section heading with the single 「全部」 entry, then
+/// the newest three reviews, each clamped to four lines.
 ///
-/// Note: 回复体在大写 `Common` 下、三个 id 均必填，且按需懒加载 — 见
-/// .agents/notes/implemented/feature/2026-09-11-discovery-pages.md
-typedef ReviewReplyLoader = Future<CommentReplyPage> Function(String commentId);
-
-/// Review block: header, the book's aggregate rating card, then the newest
-/// reviews. Renders nothing at all when the backend returns no reviews, so the
-/// detail page does not grow an empty section.
+/// Upstream has no review list on its detail page (reviews live behind
+/// `BookCommunityActions`), so the section keeps fqapp's content and adopts the
+/// shared section/row rhythm. 档案 uses the 18sp `ArchiveSection` + glass
+/// `全部` button from `wenku_archive.dart`; 经典 uses the old 15sp
+/// `DetailSectionHeader` and a plain `条数 · 全部 ›` pressable. Both share the
+/// same page/comments and the same open-all / load-more callbacks. The
+/// aggregate rating card stays gone: the detail page shows the rating once, in
+/// the hero. Renders nothing when there are no reviews at all.
 class DetailReviews extends StatelessWidget {
   final BookCommentPage page;
   final BookDetail? detail;
@@ -28,12 +36,15 @@ class DetailReviews extends StatelessWidget {
   final VoidCallback? onOpenAll;
   final bool loadingMore;
 
-  /// The book whose reviews these are; replies are fetched per review.
+  /// The book whose reviews these are.
   final String bookId;
 
-  /// Null disables the reply affordance entirely, which is what an offline
-  /// caller (a test that injected its own loaders) wants.
-  final ReviewReplyLoader? replyLoader;
+  /// True when the caller already supplies the page gutter (the ported detail
+  /// page pads its whole sliver); false adds fqapp's 16dp gutter itself.
+  final bool flush;
+
+  /// 分组卡片模式：收进一张纯白分组卡片内，头部单行收口、条间缩进细线。
+  final bool card;
 
   const DetailReviews({
     super.key,
@@ -43,523 +54,408 @@ class DetailReviews extends StatelessWidget {
     this.onOpenAll,
     this.loadingMore = false,
     this.bookId = '',
-    this.replyLoader,
+    this.flush = false,
+    this.card = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    final palette = HomePalette.of(context);
     if (page.isEmpty && page.totalCount == 0) return const SizedBox.shrink();
-    final score = detail?.scoreValue;
-    final totalCount = page.totalCount > 0 ? page.totalCount : page.comments.length;
-    final displayedComments =
-        onOpenAll != null ? page.comments.take(3).toList() : page.comments;
-    final hasMoreAffordance =
-        onOpenAll != null || (page.hasMore && onLoadMore != null);
-
+    final totalCount = page.totalCount > 0
+        ? page.totalCount
+        : page.comments.length;
+    final displayed = onOpenAll != null
+        ? page.comments.take(3).toList()
+        : page.comments;
+    final action = onOpenAll ?? (loadingMore ? null : onLoadMore);
+    final countLabel = '${formatCount(totalCount)} 条';
+    if (card) {
+      return _buildCardReviews(context, countLabel, action, displayed);
+    }
+    final horizontal = flush ? 0.0 : homeGutter;
+    final scheme = Theme.of(context).colorScheme;
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            Text(
-              page.headerLabel,
+        if (AppUiScope.isClassic(context))
+          // The classic header owns the section gutter (15sp title, plain
+          // `条数 · 全部 ›`), so it is not wrapped in the block's own padding.
+          _ClassicReviewsHeader(
+            countLabel: countLabel,
+            action: action,
+            loadingMore: loadingMore,
+            horizontal: horizontal,
+          )
+        else
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: horizontal),
+            child: Row(
               key: const Key('detail_reviews_header'),
-              style: TextStyle(
-                color: palette.ink,
-                fontSize: 17,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -0.2,
-              ),
-            ),
-            const Spacer(),
-            if (hasMoreAffordance)
-              TextButton(
-                key: const Key('detail_reviews_more'),
-                onPressed: onOpenAll ?? (loadingMore ? null : onLoadMore),
-                style: TextButton.styleFrom(
-                  foregroundColor: palette.muted,
-                  minimumSize: const Size(48, 44),
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                ),
-                child: loadingMore
-                    ? const SizedBox.square(
-                        dimension: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Text('全部书评', style: TextStyle(fontSize: 12)),
-                          const SizedBox(width: 3),
-                          const Icon(LucideIcons.chevron_right, size: 15),
-                        ],
-                      ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        _ScoreCard(score: score, label: page.scoreLabel),
-        if (page.comments.isNotEmpty) ...[
-          const SizedBox(height: 4),
-          for (final comment in displayedComments)
-            DetailCommentTile(
-              key: ValueKey('detail_review_${comment.id}'),
-              comment: comment,
-              replyLoader: replyLoader,
-            ),
-          if (onOpenAll != null && totalCount > displayedComments.length) ...[
-            const SizedBox(height: 8),
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton(
-                onPressed: onOpenAll,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: palette.ink,
-                  side: BorderSide(color: palette.line),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
+              children: [
+                Expanded(
+                  child: ArchiveSection(
+                    title: '书评',
+                    code: '03 / REVIEWS',
+                    subtitle: countLabel,
                   ),
-                  padding: const EdgeInsets.symmetric(vertical: 12),
                 ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      '查看全部 $totalCount 条书评',
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
+                if (action == null)
+                  Text(
+                    countLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: scheme.onSurfaceVariant,
+                      fontSize: 12,
                     ),
-                    const SizedBox(width: 4),
-                    const Icon(LucideIcons.chevron_right, size: 14),
-                  ],
-                ),
-              ),
+                  )
+                else
+                  GlassTextButton(
+                    key: const Key('detail_reviews_more'),
+                    compact: true,
+                    onPressed: action,
+                    child: loadingMore
+                        ? const SizedBox.square(
+                            dimension: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const AppText('全部'),
+                  ),
+              ],
             ),
-          ],
-        ],
+          ),
+        if (page.comments.isNotEmpty)
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: horizontal),
+            child: Column(
+              children: [
+                for (var i = 0; i < displayed.length; i++) ...[
+                  if (i > 0)
+                    Divider(
+                      height: 1,
+                      color: AppUiScope.isClassic(context)
+                          ? HomePalette.of(context).line
+                          : Theme.of(context).dividerColor,
+                    ),
+                  _PreviewReview(
+                    key: ValueKey('detail_review_${displayed[i].id}'),
+                    comment: displayed[i],
+                  ),
+                ],
+              ],
+            ),
+          ),
       ],
     );
   }
-}
 
-/// Aggregate rating. Shows the book's own score when it has one, otherwise the
-/// empty out-of-five prompt the official page uses.
-class _ScoreCard extends StatelessWidget {
-  final double? score;
-  final String label;
-
-  const _ScoreCard({required this.score, required this.label});
-
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildCardReviews(
+    BuildContext context,
+    String countLabel,
+    VoidCallback? action,
+    List<BookComment> displayed,
+  ) {
     final palette = HomePalette.of(context);
-    return Container(
-      key: const Key('detail_score_card'),
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-      decoration: BoxDecoration(
-        color: palette.soft,
-        borderRadius: BorderRadius.circular(12),
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        flush ? 0 : homeGutter,
+        12,
+        flush ? 0 : homeGutter,
+        0,
       ),
-      child: Row(
-        children: [
-          Text(
-            '轻点评分',
-            style: TextStyle(
-              color: palette.ink,
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const Spacer(),
-          if (score != null) ...[
-            Text(
-              score!.toStringAsFixed(1),
-              style: TextStyle(
-                color: palette.accentText,
-                fontSize: 14,
-                fontWeight: FontWeight.w700,
+      child: SurfacePanel(
+        ink: true,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              key: const Key('detail_reviews_header'),
+              padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
+                      children: [
+                        Text(
+                          '书评',
+                          style: TextStyle(
+                            fontSize: 15,
+                            height: 1.3,
+                            fontWeight: FontWeight.w600,
+                            color: palette.ink,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: Text(
+                            countLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.3,
+                              color: palette.muted,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (action != null)
+                    HomePressable(
+                      key: const Key('detail_reviews_more'),
+                      semanticLabel: '查看全部书评',
+                      onTap: action,
+                      borderRadius: BorderRadius.circular(8),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 6,
+                        ),
+                        child: loadingMore
+                            ? SizedBox.square(
+                                dimension: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: palette.muted,
+                                ),
+                              )
+                            : Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '全部',
+                                    style: TextStyle(
+                                      color: palette.muted,
+                                      fontSize: 12.5,
+                                      height: 1.3,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Icon(
+                                    LucideIcons.chevron_right,
+                                    size: 15,
+                                    color: palette.muted,
+                                  ),
+                                ],
+                              ),
+                      ),
+                    ),
+                ],
               ),
             ),
-            const SizedBox(width: 6),
+            if (displayed.isNotEmpty) ...[
+              Divider(
+                height: 1,
+                indent: 16,
+                endIndent: 16,
+                color: palette.line,
+              ),
+              for (var i = 0; i < displayed.length; i++) ...[
+                if (i > 0)
+                  Divider(
+                    height: 1,
+                    indent: 16,
+                    endIndent: 16,
+                    color: palette.line,
+                  ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: _PreviewReview(
+                    key: ValueKey('detail_review_${displayed[i].id}'),
+                    comment: displayed[i],
+                    card: true,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 4),
+            ],
           ],
-          DetailStarRow(stars: (score ?? 0) / 2, size: 17),
-        ],
+        ),
       ),
     );
   }
 }
 
-class DetailCommentTile extends StatefulWidget {
-  final BookComment comment;
-  final ReviewReplyLoader? replyLoader;
+/// Old `书评` heading: 15sp `DetailSectionHeader` with `条数 · 全部 ›` as a
+/// plain pressable, exactly the pre-#291 block. No glass, no archive code.
+class _ClassicReviewsHeader extends StatelessWidget {
+  const _ClassicReviewsHeader({
+    required this.countLabel,
+    required this.action,
+    required this.loadingMore,
+    required this.horizontal,
+  });
 
-  const DetailCommentTile({super.key, required this.comment, this.replyLoader});
+  final String countLabel;
+  final VoidCallback? action;
+  final bool loadingMore;
 
-  @override
-  State<DetailCommentTile> createState() => _DetailCommentTileState();
-}
-
-class _DetailCommentTileState extends State<DetailCommentTile> {
-  CommentReplyPage? _replies;
-  bool _loading = false;
-  bool _failed = false;
-
-  /// Replies load on first tap: a review list is long, and most reviews are
-  /// never expanded.
-  Future<void> _toggle() async {
-    if (_loading) return;
-    if (_replies != null) {
-      setState(() => _replies = null);
-      return;
-    }
-    final loader = widget.replyLoader;
-    if (loader == null) return;
-    setState(() {
-      _loading = true;
-      _failed = false;
-    });
-    try {
-      final page = await loader(widget.comment.id);
-      if (!mounted) return;
-      setState(() {
-        _replies = page;
-        _loading = false;
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _failed = true;
-        _loading = false;
-      });
-    }
-  }
+  /// Section gutter, once: the rows below use the same value.
+  final double horizontal;
 
   @override
   Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
-    final comment = widget.comment;
-    final time = comment.relativeTime();
-    final readLabel = comment.readDurationLabel;
+    final action = this.action;
+    final label = action == null ? countLabel : '$countLabel · 全部 ›';
+    final style = TextStyle(color: palette.muted, fontSize: 12);
+    return DetailSectionHeader(
+      key: const Key('detail_reviews_header'),
+      title: '书评',
+      padding: EdgeInsets.fromLTRB(horizontal, homeSectionGap, horizontal, 10),
+      action: action == null
+          ? Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: style,
+            )
+          : HomePressable(
+              key: const Key('detail_reviews_more'),
+              semanticLabel: '查看全部书评',
+              onTap: action,
+              borderRadius: BorderRadius.circular(6),
+              child: loadingMore
+                  ? const SizedBox.square(
+                      dimension: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: style,
+                    ),
+            ),
+    );
+  }
+}
+
+/// Compact review row used on the detail page.
+///
+/// Upstream rhythm: 22dp round avatar, 12dp name with a muted `★ 10`, then the
+/// review clamped to four lines. Likes, replies and the score summary stay in
+/// the 「全部书评」 sheet, not in the preview.
+class _PreviewReview extends StatelessWidget {
+  final BookComment comment;
+  final bool card;
+
+  const _PreviewReview({super.key, required this.comment, this.card = false});
+
+  @override
+  Widget build(BuildContext context) {
+    if (comment.collapsedByServer) return DetailCommentTile(comment: comment);
+
+    final palette = HomePalette.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final score = comment.score;
+    final scoreLabel = score == score.roundToDouble()
+        ? score.toInt().toString()
+        : score.toString();
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 14),
+      padding: EdgeInsets.symmetric(vertical: card ? 12 : 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              ClipOval(
-                child: SizedBox.square(
-                  dimension: 30,
-                  child: comment.userAvatar.isEmpty
-                      ? ColoredBox(
-                          color: palette.soft,
-                          child: Icon(
-                            LucideIcons.user,
-                            size: 15,
-                            color: palette.muted,
-                          ),
-                        )
-                      : CachedNetworkImage(
-                          cacheManager: PosterCache.instance,
-                          imageUrl: comment.userAvatar,
-                          fit: BoxFit.cover,
-                          // 30dp avatar; decode at 2×. CachedNetworkImage also
-                          // adds the disk cache a bare Image.network lacks.
-                          memCacheWidth: 64,
-                          errorWidget: (context, _, _) => ColoredBox(
-                            color: palette.soft,
-                            child: Icon(
-                              LucideIcons.user,
-                              size: 15,
-                              color: palette.muted,
-                            ),
-                          ),
-                        ),
-                ),
-              ),
-              const SizedBox(width: 9),
+              _avatar(context),
+              const SizedBox(width: 8),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            comment.userName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: palette.ink,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        if (comment.score > 0) ...[
-                          const SizedBox(width: 8),
-                          DetailStarRow(stars: comment.stars, size: 10),
-                        ],
-                      ],
-                    ),
-                    if (time.isNotEmpty) ...[
-                      const SizedBox(height: 2),
-                      Text(
-                        time,
-                        style: TextStyle(
-                          color: palette.muted,
-                          fontSize: 11,
-                          height: 1.3,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-          ),
-          if (readLabel.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              readLabel,
-              style: TextStyle(color: palette.muted, fontSize: 11, height: 1.3),
-            ),
-          ],
-          const SizedBox(height: 8),
-          if (comment.text.isNotEmpty)
-            Text(
-              comment.text,
-              key: ValueKey('detail_review_text_${comment.id}'),
-              style: TextStyle(
-                color: palette.ink,
-                fontSize: 13.5,
-                height: 1.65,
-              ),
-            ),
-          if (comment.imageUrls.isNotEmpty) ...[
-            if (comment.text.isNotEmpty) const SizedBox(height: 8),
-            CommentImages(imageUrls: comment.imageUrls),
-          ],
-          if (comment.diggCount > 0 || comment.replyCount > 0) ...[
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                if (comment.diggCount > 0) ...[
-                  Icon(LucideIcons.thumbs_up, size: 13, color: palette.muted),
-                  const SizedBox(width: 4),
-                  Text(
-                    '${comment.diggCount}',
-                    style: TextStyle(color: palette.muted, fontSize: 11.5),
-                  ),
-                ],
-                if (comment.diggCount > 0 && comment.replyCount > 0)
-                  const SizedBox(width: 16),
-                if (comment.replyCount > 0) _replyToggle(palette, comment),
-              ],
-            ),
-          ],
-          if (_failed) ...[
-            const SizedBox(height: 8),
-            Text(
-              '回复加载失败',
-              key: ValueKey('detail_reply_error_${comment.id}'),
-              style: TextStyle(color: palette.muted, fontSize: 11.5),
-            ),
-          ],
-          if (_replies case final CommentReplyPage loaded)
-            _ReplyList(
-              key: ValueKey('detail_replies_${comment.id}'),
-              page: loaded,
-            ),
-        ],
-      ),
-    );
-  }
-
-  /// `回复 N` doubles as the expand/collapse control, so the count the official
-  /// page shows becomes the way to read them.
-  Widget _replyToggle(HomePalette palette, BookComment comment) {
-    final open = _replies != null;
-    final canOpen = widget.replyLoader != null;
-    final label = _replies?.totalCount ?? comment.replyCount;
-    final row = Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(LucideIcons.message_circle, size: 13, color: palette.muted),
-        const SizedBox(width: 4),
-        Text(
-          canOpen ? '回复 $label' : '$label',
-          style: TextStyle(color: palette.muted, fontSize: 11.5),
-        ),
-        if (canOpen) ...[
-          const SizedBox(width: 2),
-          Icon(
-            open ? LucideIcons.chevron_up : LucideIcons.chevron_down,
-            size: 13,
-            color: palette.muted,
-          ),
-        ],
-      ],
-    );
-    if (!canOpen) return row;
-    return HomePressable(
-      key: ValueKey('detail_reply_toggle_${comment.id}'),
-      semanticLabel: open ? '收起回复' : '查看 $label 条回复',
-      onTap: () => unawaited(_toggle()),
-      borderRadius: BorderRadius.circular(6),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        child: _loading
-            ? SizedBox.square(
-                dimension: 13,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: palette.muted,
-                ),
-              )
-            : row,
-      ),
-    );
-  }
-}
-
-/// Replies to one review, indented under it.
-class _ReplyList extends StatelessWidget {
-  final CommentReplyPage page;
-
-  const _ReplyList({super.key, required this.page});
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = HomePalette.of(context);
-    if (page.isEmpty) {
-      return Padding(
-        padding: const EdgeInsets.only(top: 8),
-        child: Text(
-          '暂无回复',
-          style: TextStyle(color: palette.muted, fontSize: 11.5),
-        ),
-      );
-    }
-    return Container(
-      margin: const EdgeInsets.only(top: 10),
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-      decoration: BoxDecoration(
-        color: palette.soft,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const SizedBox(height: 6),
-          for (final reply in page.replies) _ReplyTile(reply: reply),
-          if (page.hasMore)
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Text(
-                '仅显示部分回复',
-                style: TextStyle(color: palette.muted, fontSize: 11),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ReplyTile extends StatelessWidget {
-  final CommentReply reply;
-
-  const _ReplyTile({required this.reply});
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = HomePalette.of(context);
-    final time = reply.relativeTime();
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          ClipOval(
-            child: SizedBox.square(
-              dimension: 22,
-              child: reply.userAvatar.isEmpty
-                  ? ColoredBox(
-                      color: palette.surface,
-                      child: Icon(
-                        LucideIcons.user,
-                        size: 11,
-                        color: palette.muted,
-                      ),
-                    )
-                  : CachedNetworkImage(
-                      cacheManager: PosterCache.instance,
-                      imageUrl: reply.userAvatar,
-                      fit: BoxFit.cover,
-                      // 22dp avatar; decode at 2×.
-                      memCacheWidth: 48,
-                      errorWidget: (context, _, _) => ColoredBox(
-                        color: palette.surface,
-                        child: Icon(
-                          LucideIcons.user,
-                          size: 11,
-                          color: palette.muted,
-                        ),
-                      ),
-                    ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+                child: Row(
                   children: [
                     Flexible(
-                      child: Text(
-                        reply.userName,
+                      child: AppText(
+                        comment.userName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: palette.muted,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
+                          color: card ? palette.ink : scheme.onSurface,
+                          fontSize: card ? 13 : 12,
+                          fontWeight: card ? FontWeight.w500 : null,
+                          height: 1.4,
                         ),
                       ),
                     ),
-                    if (time.isNotEmpty) ...[
+                    if (comment.authorLiked) ...[
                       const SizedBox(width: 6),
-                      Text(
-                        time,
-                        style: TextStyle(color: palette.muted, fontSize: 10.5),
+                      AuthorLikedBadge(
+                        key: ValueKey(
+                          'detail_preview_author_liked_${comment.id}',
+                        ),
+                        mutedColor: card
+                            ? palette.muted
+                            : scheme.onSurfaceVariant,
                       ),
                     ],
                   ],
                 ),
-                const SizedBox(height: 3),
-                if (reply.text.isNotEmpty)
-                  Text(
-                    reply.text,
-                    style: TextStyle(
-                      color: palette.ink,
-                      fontSize: 12.5,
-                      height: 1.55,
-                    ),
+              ),
+              if (comment.score > 0) ...[
+                const SizedBox(width: 8),
+                AppText(
+                  '★ $scoreLabel',
+                  style: TextStyle(
+                    color: card ? palette.muted : scheme.onSurfaceVariant,
+                    fontSize: 11.5,
+                    height: 1.4,
                   ),
-                if (reply.imageUrls.isNotEmpty) ...[
-                  if (reply.text.isNotEmpty) const SizedBox(height: 8),
-                  CommentImages(imageUrls: reply.imageUrls),
-                ],
+                ),
               ],
-            ),
+            ],
           ),
+          SizedBox(height: card ? 6 : 4),
+          if (comment.text.isNotEmpty)
+            // #477：书评正文同样长按选中复制；表情句仍交给 CommentEmojiText 渲染。
+            CopyableText(
+              comment.text,
+              child: CommentEmojiText(
+                key: ValueKey('detail_review_text_${comment.id}'),
+                text: comment.text,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: card ? palette.ink : scheme.onSurface,
+                  fontSize: card ? 13.5 : 13,
+                  height: card ? 1.55 : 1.5,
+                ),
+              ),
+            ),
         ],
+      ),
+    );
+  }
+
+  /// 22dp round avatar showing the first character of the name.
+  Widget _avatar(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final name = comment.userName.trim();
+    final fallback = ColoredBox(
+      color: scheme.surfaceContainerHighest,
+      child: Center(
+        child: Text(
+          name.isEmpty ? '读' : name.substring(0, 1),
+          textScaler: TextScaler.noScaling,
+          style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 11),
+        ),
+      ),
+    );
+    final avatar = comment.userAvatar;
+    return ClipOval(
+      child: SizedBox.square(
+        dimension: 22,
+        child: avatar.isEmpty
+            ? fallback
+            : CachedNetworkImage(
+                cacheManager: PosterCache.instance,
+                imageUrl: avatar,
+                fit: BoxFit.cover,
+                memCacheWidth: 44,
+                errorWidget: (context, _, _) => fallback,
+              ),
       ),
     );
   }

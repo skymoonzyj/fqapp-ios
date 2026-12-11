@@ -1,9 +1,11 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:fqapp/models/text_replacement_rule.dart';
+import 'package:fqapp/services/text_replacement_engine.dart';
+import 'package:fqapp/services/text_replacement_store.dart';
 
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/audio_page.dart';
@@ -13,6 +15,7 @@ import 'package:fqapp/services/reader_underline_store.dart';
 import 'package:fqapp/widgets/reader/reader_paged_view.dart';
 import 'package:fqapp/widgets/reader/reader_paragraph_menu.dart';
 import 'package:fqapp/widgets/reader/reader_text_selection.dart';
+import 'package:fqapp/widgets/wenku/wenku_ui.dart';
 
 import 'support/fakes.dart';
 
@@ -39,8 +42,8 @@ String _legacyHtml() {
     '</article>',
   );
   final cached =
-      '\u001efqapp:chapter:2\n'
-      '{"version":2,"illustrationsChecked":true,"paragraphIdsChecked":true,'
+      '\u001efqapp:chapter:3\n'
+      '{"version":3,"blockTypesChecked":true,"illustrationsChecked":true,"paragraphIdsChecked":true,'
       '"paragraphParserRevision":1,"legacyText":${jsonEncode(content.legacyText)},'
       '"blocks":[{"type":"text","text":"“对不起......”","idx":0},'
       '{"type":"text","text":"“老子是兔子啊！”","idx":1}]}';
@@ -104,6 +107,7 @@ Widget _app(
   ReaderUnderlineStore store, {
   String? html,
   bool localOnly = false,
+  TextReplacementStore? replacementStore,
 }) => MaterialApp(
   home: ReaderPage(
     bookId: 'reader-test',
@@ -116,6 +120,7 @@ Widget _app(
     chapterLoader: (_) async =>
         parseChapterContent(html ?? _html).toCacheText(),
     underlineStore: store,
+    replacementStore: replacementStore,
   ),
 );
 
@@ -123,9 +128,9 @@ Widget _app(
 Future<void> _longPressParagraph(WidgetTester tester, int paraIndex) async {
   final finder = find.byKey(ValueKey('reader-paragraph-$paraIndex'));
   await tester.ensureVisible(finder);
-  await tester.pumpAndSettle();
+  await pumpReaderAndSettle(tester);
   await tester.longPress(finder);
-  await tester.pumpAndSettle();
+  await pumpReaderAndSettle(tester);
 }
 
 /// Drags the end handle into the next paragraph with two slop-crossing
@@ -140,7 +145,7 @@ Future<void> _dragEndHandleIntoNextParagraph(WidgetTester tester) async {
   await gesture.moveBy(const Offset(0, 30));
   await tester.pump();
   await gesture.up();
-  await tester.pumpAndSettle();
+  await pumpReaderAndSettle(tester);
 }
 
 /// The mark painter of the block whose text contains [textHint].
@@ -161,10 +166,108 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() {
-    SharedPreferences.setMockInitialValues({'reader_page_mode': 'scroll'});
+    setSingleChapterPrefs({'reader_page_mode': 'scroll'});
     TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(
       AppLifecycleState.resumed,
     );
+  });
+
+  testWidgets('long press finds a saved range after earlier text shrinks', (
+    tester,
+  ) async {
+    const html =
+        '<p idx="0">AAAAAAAAAAAAAAAAAAAA</p><p idx="1">abcdefghijk</p>';
+    final replacements = TextReplacementStore();
+    await replacements.save(
+      enabled: true,
+      rules: [
+        const TextReplacementRule(
+          id: 'a',
+          pattern: 'AAAAAAAAAAAAAAAAAAAA',
+          replacement: 'X',
+        ),
+      ],
+    );
+    await tester.runAsync(
+      () => TextReplacementEngine.instance.transform(
+        source: parseChapterContent(html),
+        chapterTitle: '第一章',
+        snapshot: replacements.snapshot,
+      ),
+    );
+    final store = _MemoryUnderlines();
+    // Title [0,3), separator; first paragraph [4,24), separator.
+    const record = ReaderRangeUnderline(
+      bookId: 'reader-test',
+      chapterId: 'c1',
+      start: 25,
+      end: 30,
+      text: 'abcde',
+    );
+    store.entries[record.key] = record.toMap();
+    await pumpReaderWidget(
+      tester,
+      _app(store, html: html, replacementStore: replacements),
+    );
+    await pumpReaderAndSettle(tester);
+    final paragraph = find.byKey(const ValueKey('reader-paragraph-1'));
+    final rect = tester.getRect(paragraph);
+    await tester.longPressAt(Offset(rect.left + 45, rect.top + 12));
+    await pumpReaderAndSettle(tester);
+    expect(find.text('删除划线'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('reader-action-underline')));
+    await pumpReaderAndSettle(tester);
+    expect(store.entries, isEmpty);
+  });
+
+  testWidgets('a saved mark inside a replaced word stays deletable by identity', (
+    tester,
+  ) async {
+    const html = '<p idx="0">abcdefghijklmnop</p>';
+    final replacements = TextReplacementStore();
+    await replacements.save(
+      enabled: true,
+      rules: [
+        const TextReplacementRule(
+          id: 'a',
+          pattern: 'abcdefghijklmnop',
+          replacement: 'XYZ',
+        ),
+      ],
+    );
+    await tester.runAsync(
+      () => TextReplacementEngine.instance.transform(
+        source: parseChapterContent(html),
+        chapterTitle: '第一章',
+        snapshot: replacements.snapshot,
+      ),
+    );
+    final store = _MemoryUnderlines();
+    // The old mark covers only letters inside the original word, not all of it.
+    const record = ReaderRangeUnderline(
+      bookId: 'reader-test',
+      chapterId: 'c1',
+      start: 6,
+      end: 9,
+      text: 'cde',
+    );
+    store.entries[record.key] = record.toMap();
+    await pumpReaderWidget(
+      tester,
+      _app(store, html: html, replacementStore: replacements),
+    );
+    await pumpReaderAndSettle(tester);
+    final rect = tester.getRect(
+      find.byKey(const ValueKey('reader-paragraph-0')),
+    );
+    await tester.longPressAt(Offset(rect.left + 45, rect.top + 12));
+    await pumpReaderAndSettle(tester);
+    final undo = find.byKey(const ValueKey('reader-action-underline'));
+    // The restored displayed range happens to cover the whole transformed paragraph.
+    expect(find.text('取消划线'), findsOneWidget);
+    await tester.tap(undo);
+    await pumpReaderAndSettle(tester);
+    expect(store.entries, isEmpty);
   });
 
   // `/api/content` answers with plain text and no `<p idx>`, so those chapters
@@ -178,43 +281,78 @@ void main() {
   // GestureDetector needs the callback forwarded from ReaderPagedView. Scroll
   // mode was the only path covered, so 翻页 readers got no menu at all.
   testWidgets('paged mode also opens the menu on a long press', (tester) async {
-    SharedPreferences.setMockInitialValues({'reader_page_mode': 'paged'});
+    setSingleChapterPrefs({
+      'reader_page_mode': 'paged',
+      'reader_negative_brightness': 0.45,
+    });
     final store = _MemoryUnderlines();
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(store));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(store));
+    await pumpReaderAndSettle(tester);
 
     final finder = find.byKey(const ValueKey('reader-paragraph-press-0'));
     expect(finder, findsOneWidget);
     await tester.longPress(finder);
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
 
     expect(find.byKey(const ValueKey('reader-action-copy')), findsOneWidget);
     expect(find.byKey(const ValueKey('reader-action-listen')), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: find.byKey(const ValueKey('reader-action-copy')),
+        matching: find.byKey(
+          const ValueKey('reader-negative-brightness-filter'),
+        ),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.ancestor(
+        of: find.byKey(const ValueKey('reader-paragraph-press-0')),
+        matching: find.byKey(
+          const ValueKey('reader-negative-brightness-filter'),
+        ),
+      ),
+      findsOneWidget,
+    );
   });
 
-  // The official bar takes u_ #FF303030 by day and s7 #FF1C1C1C at night
-  // (selection/m.java#o); the mapping used to be recorded the other way round.
-  testWidgets('the bar background is #FF303030 by day and #FF1C1C1C at night', (
-    tester,
-  ) async {
-    Future<Color?> barColor({required bool dark}) async {
-      await tester.pumpWidget(
+  // The Wenku8 port replaced the official Fanqie #FF303030 PopupWindow with one
+  // live glass bar. The bar no longer pins its own tint: it inherits the shared
+  // glass tint of the ambient theme, so day keeps the milk plate and night the
+  // near-black one and the white labels stay legible either way.
+  testWidgets('the bar keeps a day and night glass tint', (tester) async {
+    Future<Color> barTint({required bool dark}) async {
+      await pumpReaderWidget(
+        tester,
         MaterialApp(
-          home: ReaderParagraphMenu(isDark: dark, onAction: (_) {}),
+          theme: ThemeData(
+            brightness: dark ? Brightness.dark : Brightness.light,
+          ),
+          home: Scaffold(
+            body: ReaderParagraphMenu(isDark: dark, onAction: (_) {}),
+          ),
         ),
       );
-      final containers = tester.widgetList<Container>(
-        find.byWidgetPredicate(
-          (widget) => widget is Container && widget.decoration is BoxDecoration,
-        ),
+      await pumpReaderAndSettle(tester);
+      expect(
+        find.byKey(const ValueKey('reader-selection-glass-bar')),
+        findsOneWidget,
       );
-      return (containers.single.decoration! as BoxDecoration).color;
+      final context = tester.element(
+        find.byKey(const ValueKey('reader-selection-glass-bar')),
+      );
+      return GlassAppearance.tintOf(
+        context,
+        opacity: GlassAppearance.of(context).opacity,
+      );
     }
 
-    expect(await barColor(dark: false), const Color(0xFF303030));
-    expect(await barColor(dark: true), const Color(0xFF1C1C1C));
+    final day = await barTint(dark: false);
+    final night = await barTint(dark: true);
+    expect(day, const Color(0xFFFEFDF8));
+    expect(night.computeLuminance(), lessThan(0.1));
   });
 
   testWidgets('long press selects the paragraph with wash and handles', (
@@ -223,8 +361,8 @@ void main() {
     final store = _MemoryUnderlines();
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(store));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(store));
+    await pumpReaderAndSettle(tester);
 
     const startHandle = ValueKey('reader-selection-handle-start');
     const endHandle = ValueKey('reader-selection-handle-end');
@@ -245,23 +383,23 @@ void main() {
 
     // Dismissing the bar cancels the selection, like the official unselect.
     await tester.tapAt(const Offset(200, 60));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     expect(find.byKey(startHandle), findsNothing);
     expect(find.byKey(endHandle), findsNothing);
   });
 
   testWidgets('paged mode floats the handles too', (tester) async {
-    SharedPreferences.setMockInitialValues({'reader_page_mode': 'paged'});
+    setSingleChapterPrefs({'reader_page_mode': 'paged'});
     final store = _MemoryUnderlines();
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(store));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(store));
+    await pumpReaderAndSettle(tester);
 
     await tester.longPress(
       find.byKey(const ValueKey('reader-paragraph-press-0')),
     );
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
 
     expect(
       find.byKey(const ValueKey('reader-selection-handle-start')),
@@ -298,8 +436,8 @@ void main() {
     );
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(_MemoryUnderlines()));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(_MemoryUnderlines()));
+    await pumpReaderAndSettle(tester);
 
     const full = '“对不起......”';
     await _longPressParagraph(tester, 0);
@@ -313,7 +451,7 @@ void main() {
     expect(find.byKey(const ValueKey('reader-action-copy')), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('reader-action-copy')));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     expect(copied, hasLength(1));
     expect(copied.single.length, greaterThan(full.length));
     expect(copied.single.startsWith(full), isTrue);
@@ -325,8 +463,8 @@ void main() {
     final store = _MemoryUnderlines();
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(store));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(store));
+    await pumpReaderAndSettle(tester);
 
     Future<List<ReaderRangeUnderline>> savedRanges() async => [
       for (final raw in store.entries.values)
@@ -335,9 +473,9 @@ void main() {
 
     await _longPressParagraph(tester, 0);
     await _dragEndHandleIntoNextParagraph(tester);
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     await tester.tap(find.byKey(const ValueKey('reader-action-underline')));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
 
     final ranges = await savedRanges();
     expect(ranges, hasLength(1));
@@ -351,10 +489,10 @@ void main() {
     // The same selection now offers 删除划线 and removes the record.
     await _longPressParagraph(tester, 0);
     await _dragEndHandleIntoNextParagraph(tester);
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     expect(find.text('删除划线'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('reader-action-underline')));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     expect(await savedRanges(), isEmpty);
     // The paragraph record space stays untouched by range operations.
     expect(store.entries, isEmpty);
@@ -413,8 +551,8 @@ void main() {
     final store = _MemoryUnderlines();
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(store, html: plainHtml));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(store, html: plainHtml));
+    await pumpReaderAndSettle(tester);
 
     // Upstream gave no ids, so paragraphs fall back to their ordinal.
     final content = parseChapterContent(plainHtml);
@@ -440,12 +578,12 @@ void main() {
     final store = _MemoryUnderlines();
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(store, html: plainHtml));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(store, html: plainHtml));
+    await pumpReaderAndSettle(tester);
 
     await _longPressParagraph(tester, 0);
     await tester.tap(find.byKey(const ValueKey('reader-action-underline')));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
 
     final saved = ReaderUnderline.fromMap(store.entries.values.single)!;
     expect(saved.paraIndex, isNull);
@@ -456,7 +594,7 @@ void main() {
     await _longPressParagraph(tester, 0);
     expect(find.text('取消划线'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('reader-action-underline')));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     expect(store.entries, isEmpty);
   });
 
@@ -465,8 +603,8 @@ void main() {
   ) async {
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(_MemoryUnderlines()));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(_MemoryUnderlines()));
+    await pumpReaderAndSettle(tester);
 
     await _longPressParagraph(tester, 0);
     expect(find.byKey(const ValueKey('reader-action-copy')), findsOneWidget);
@@ -477,15 +615,17 @@ void main() {
     );
     expect(find.text('取消划线'), findsNothing);
     await tester.tapAt(const Offset(200, 60));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('local-only paragraph actions offer 从本段听 via system TTS', (tester) async {
+  testWidgets('local-only paragraph actions offer 从本段听 via system TTS', (
+    tester,
+  ) async {
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(_MemoryUnderlines(), localOnly: true));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(_MemoryUnderlines(), localOnly: true));
+    await pumpReaderAndSettle(tester);
 
     await _longPressParagraph(tester, 0);
     expect(find.byKey(const ValueKey('reader-action-copy')), findsOneWidget);
@@ -498,12 +638,16 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('复制 puts the whole paragraph on the clipboard', (tester) async {
+  testWidgets('复制 retries a failed clipboard write with the same paragraph', (
+    tester,
+  ) async {
     final copied = <String>[];
+    var failCopy = true;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       SystemChannels.platform,
       (call) async {
         if (call.method == 'Clipboard.setData') {
+          if (failCopy) throw PlatformException(code: 'clipboard-unavailable');
           copied.add((call.arguments as Map)['text'] as String);
         }
         return null;
@@ -517,12 +661,18 @@ void main() {
     );
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(_MemoryUnderlines()));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(_MemoryUnderlines()));
+    await pumpReaderAndSettle(tester);
 
     await _longPressParagraph(tester, 0);
-    await tester.tap(find.byKey(const ValueKey('reader-action-copy')));
-    await tester.pumpAndSettle();
+    final copy = find.byKey(const ValueKey('reader-action-copy'));
+    await tester.tap(copy);
+    await pumpReaderAndSettle(tester);
+    expect(find.text('复制失败，请重试'), findsOneWidget);
+    expect(copy.hitTestable(), findsOneWidget);
+    failCopy = false;
+    await tester.tap(copy);
+    await pumpReaderAndSettle(tester);
 
     expect(copied, ['“对不起......”']);
     expect(find.text('已复制'), findsOneWidget);
@@ -534,12 +684,12 @@ void main() {
     final store = _MemoryUnderlines();
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(store));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(store));
+    await pumpReaderAndSettle(tester);
 
     await _longPressParagraph(tester, 0);
     await tester.tap(find.byKey(const ValueKey('reader-action-underline')));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
 
     expect(store.entries, hasLength(1));
     final saved = ReaderUnderline.fromMap(store.entries.values.single)!;
@@ -558,7 +708,7 @@ void main() {
     await _longPressParagraph(tester, 0);
     expect(find.text('取消划线'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('reader-action-underline')));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     expect(store.entries, isEmpty);
     expect(find.text('已取消划线'), findsOneWidget);
   });
@@ -566,16 +716,16 @@ void main() {
   testWidgets('从本段听 opens the listening page for this chapter', (tester) async {
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(_MemoryUnderlines()));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(_MemoryUnderlines()));
+    await pumpReaderAndSettle(tester);
 
     await _longPressParagraph(tester, 1);
     await tester.tap(find.byKey(const ValueKey('reader-action-listen')));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
 
     // The listening page is pushed on top of the reader for this chapter.
-    await tester.tap(find.text('听书'));
-    await tester.pumpAndSettle();
+    await tester.tap(find.text('智能朗读'));
+    await pumpReaderAndSettle(tester);
     expect(find.byType(AudioPage), findsOneWidget);
     final audio = tester.widget<AudioPage>(find.byType(AudioPage));
     expect(audio.bookId, 'reader-test');
@@ -594,18 +744,18 @@ void main() {
   ) async {
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(_MemoryUnderlines()));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(_MemoryUnderlines()));
+    await pumpReaderAndSettle(tester);
 
     // Paragraph 0 has no `<span start_time>`. This is still a paragraph-anchored
     // request, so it carries an explicit zero: falling back to null would resume
     // saved history instead of starting the chapter at its opening.
     await _longPressParagraph(tester, 0);
     await tester.tap(find.byKey(const ValueKey('reader-action-listen')));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
 
-    await tester.tap(find.text('听书'));
-    await tester.pumpAndSettle();
+    await tester.tap(find.text('智能朗读'));
+    await pumpReaderAndSettle(tester);
     final audio = tester.widget<AudioPage>(find.byType(AudioPage));
     expect(audio.startPosition, Duration.zero);
     expect(tester.takeException(), isNull);
@@ -621,7 +771,8 @@ void main() {
       final requests = <String>[];
       await tester.binding.setSurfaceSize(const Size(400, 800));
       addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(
+      await pumpReaderWidget(
+        tester,
         MaterialApp(
           home: ReaderPage(
             bookId: 'reader-test',
@@ -638,7 +789,7 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      await pumpReaderAndSettle(tester);
       // Reading old text must never wait on the timeline: the cached chapter is
       // used as-is, so no request is made for it.
       expect(requests.where((id) => id == 'c1'), isEmpty);
@@ -649,12 +800,12 @@ void main() {
 
       await _longPressParagraph(tester, 1);
       await tester.tap(find.byKey(const ValueKey('reader-action-listen')));
-      await tester.pumpAndSettle();
+      await pumpReaderAndSettle(tester);
 
       // Asking to listen from a paragraph pays for the timeline exactly once,
       // and the resulting position comes from the freshly parsed chapter.
-      await tester.tap(find.text('听书'));
-      await tester.pumpAndSettle();
+      await tester.tap(find.text('智能朗读'));
+      await pumpReaderAndSettle(tester);
       expect(requests.where((id) => id == 'c1'), hasLength(1));
       final audio = tester.widget<AudioPage>(find.byType(AudioPage));
       expect(audio.startPosition, const Duration(milliseconds: 4200));
@@ -731,8 +882,8 @@ void main() {
   ) async {
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(_MemoryUnderlines(), html: _longHtml));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(_MemoryUnderlines(), html: _longHtml));
+    await pumpReaderAndSettle(tester);
 
     await _longPressParagraph(tester, 0);
     final start = tester.getCenter(
@@ -761,7 +912,7 @@ void main() {
     expect(_painterFor(tester, '虽然没有')!.selectionRange, const (0, 1));
 
     await gesture.up();
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     // A dragged range: the bar reopens without 从本段听.
     expect(find.byKey(const ValueKey('reader-action-copy')), findsOneWidget);
     expect(find.byKey(const ValueKey('reader-action-listen')), findsNothing);
@@ -775,8 +926,8 @@ void main() {
   ) async {
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(_MemoryUnderlines()));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(_MemoryUnderlines()));
+    await pumpReaderAndSettle(tester);
 
     final center = tester.getCenter(
       find.byKey(const ValueKey('reader-paragraph-0')),
@@ -791,7 +942,7 @@ void main() {
     expect(_painterFor(tester, '老子')!.selectionRange, isNotNull);
 
     await gesture.up();
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     // The bar reopens at the finger for the dragged range.
     expect(find.byKey(const ValueKey('reader-action-copy')), findsOneWidget);
     expect(find.byKey(const ValueKey('reader-action-listen')), findsNothing);
@@ -815,14 +966,14 @@ void main() {
     store.entries[record.key] = record.toMap();
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(store, html: _longHtml));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(store, html: _longHtml));
+    await pumpReaderAndSettle(tester);
 
     final line = tester.getRect(
       find.byKey(const ValueKey('reader-paragraph-0')),
     );
     await tester.longPressAt(Offset(line.left + 20, line.top + 15));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
 
     expect(_painterFor(tester, '前十八年')!.selectionRange, const (0, 8));
     expect(find.text('删除划线'), findsOneWidget);
@@ -845,8 +996,8 @@ void main() {
     store.entries[record.key] = record.toMap();
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(_app(store, html: _longHtml));
-    await tester.pumpAndSettle();
+    await pumpReaderWidget(tester, _app(store, html: _longHtml));
+    await pumpReaderAndSettle(tester);
 
     // The long press restores the exact range, which happens to be the whole
     // paragraph — the bar must still offer the undo action for the range
@@ -856,7 +1007,7 @@ void main() {
     expect(find.text('划线'), findsNothing);
 
     await tester.tap(find.byKey(const ValueKey('reader-action-underline')));
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     // The range record is gone and no paragraph record was created or left.
     expect(store.entries, isEmpty);
   });

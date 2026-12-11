@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -61,7 +61,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(player.calls, contains('seek:37'));
+      // 存档进度不再是「prepare 完再 seek」，而是随 create 当起播位置。
+      expect(player.createdStartMs, [37000]);
       expect(player.isPlaying, isTrue);
       expect(store.entry?['kind'], 'manju');
       expect(store.entry?['id'], 'manju-series');

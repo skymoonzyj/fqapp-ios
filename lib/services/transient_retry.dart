@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+
+import 'api_client.dart';
 
 /// Retries a transient async failure a few times with linear backoff.
 ///
-/// The in-app backend draws a pooled device per upstream request. The audio
-/// player host occasionally rejects that device with a body-level 403 inside
-/// an HTTP 200 ("invalid aid"); the next draw usually succeeds, so the
-/// listening page retries the source fetch before surfacing an error.
+/// The listening page uses this for recoverable transport failures. HTTP
+/// authentication and same-device backoff are owned by the backend; a body
+/// business code alone does not establish whether another attempt can recover.
 Future<T> retryTransient<T>(
   Future<T> Function() task, {
   int attempts = 3,
@@ -21,9 +25,8 @@ Future<T> retryTransient<T>(
       return await task();
     } catch (error) {
       lastError = error;
-      // Deterministic failures (a business code that will answer the same way
-      // every time) must not burn the remaining attempts and their backoff;
-      // callers that can tell them apart pass [shouldRetry].
+      // Failures outside the caller's recovery policy must not burn the
+      // remaining attempts and their backoff; callers pass [shouldRetry].
       if (shouldRetry != null && !shouldRetry(error)) break;
       if (attempt + 1 < attempts) {
         await Future<void>.delayed(baseDelay * (attempt + 1));
@@ -31,4 +34,22 @@ Future<T> retryTransient<T>(
     }
   }
   throw lastError!;
+}
+
+/// Whether [error] is a transient failure worth another attempt.
+///
+/// A dropped connection, HTTP 408/429 or a 5xx can recover. A timeout already
+/// spent its deadline; other 4xx and business codes have no recovery policy
+/// here. Backend authentication retries must not be multiplied blindly.
+bool isTransientNetworkFailure(Object error) {
+  if (error is ApiException) {
+    final status = error.statusCode;
+    if (status == null) return false;
+    return status == HttpStatus.requestTimeout ||
+        status == HttpStatus.tooManyRequests ||
+        status >= 500;
+  }
+  return error is SocketException ||
+      error is HttpException ||
+      error is http.ClientException;
 }

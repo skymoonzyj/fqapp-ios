@@ -1,21 +1,55 @@
-import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart';
+// Upstream source: Wenku8_Flutter rev ebcd7f1
+//   lib/offline_widgets.dart (OfflineCachePage: ArchiveFeaturePage shell,
+//     ArchiveSection '本地存储', cached-byte caption, ContentPanel book rows,
+//     empty-copy placement, GlassIconButton clear action)
+//   lib/local_maintenance_page.dart (ContentPanel row rhythm and typography)
+// Mechanical substitutions:
+// - fqapp's ChapterCacheStore / BookTxtExport / openCachedBook stay untouched;
+//   only the presentation scaffold changes.
+// - The upstream OfflineBookMenu (GlassMenuAnchor) is not part of the shared
+//   slice; the two explicit row actions (export TXT, delete cache) keep their
+//   keys and tooltips.
+// - `formatCacheBytes`, `AppText`, `ContentPanel`, `ArchiveFeaturePage`,
+//   `ArchiveSection` and `GlassIconButton` are re-used as-is. E-ink delete
+//   colour still follows `HomePalette.eink`.
+// - The classic style keeps the original SettingsScaffold shell, summary card
+//   and SettingsGroupCard rows; both presentations share this page's State.
+//   Both presentations show separate chapter text and illustration sizes.
+import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../models/media_item.dart';
 import '../services/api_client.dart';
 import '../services/book_txt_export.dart';
 import '../services/chapter_cache_store.dart';
 import '../services/library_store.dart';
+import '../services/reader_chapter_order.dart';
+import '../services/shuqi_reader_source.dart';
+import '../widgets/app_ui/app_ui_scope.dart';
+import '../widgets/cache/cache_list_anchor.dart';
+import '../widgets/cache/cache_page_widgets.dart';
+import '../widgets/home/home_design.dart';
+import '../widgets/settings/settings_widgets.dart';
+import '../widgets/shelf/shelf_design.dart';
+import '../widgets/wenku/wenku_ui.dart';
 import 'cached_book_reader.dart';
 
 class CachedBooksPage extends StatefulWidget {
   final ChapterCacheStore? cacheStore;
   final ReaderStore? readerStore;
 
-  /// 导出时重取的目录与正文加载器、以及落点；都缺省走实时实现，
+  /// 导出时重取的目录、缓存缺章时的正文加载器与落点；
   /// 注入后测试可完全离线（与详情页的 loader 注入同一套路）。
   final Future<List<Chapter>> Function(String bookId)? exportDirectoryLoader;
   final Future<String> Function(Chapter chapter)? exportChapterLoader;
+
+  /// Shuqi exports have separate loaders so a missing override can never
+  /// dispatch a source-qualified cache ID through the Fanqie endpoints.
+  final Future<Map<String, dynamic>> Function(String bookId)?
+  exportShuqiTocLoader;
+  final Future<Map<String, dynamic>> Function(String bookId, String chapterId)?
+  exportShuqiChapterLoader;
   final TxtSink? exportSink;
 
   const CachedBooksPage({
@@ -24,6 +58,8 @@ class CachedBooksPage extends StatefulWidget {
     this.readerStore,
     this.exportDirectoryLoader,
     this.exportChapterLoader,
+    this.exportShuqiTocLoader,
+    this.exportShuqiChapterLoader,
     this.exportSink,
   });
 
@@ -35,6 +71,7 @@ class _CachedBooksPageState extends State<CachedBooksPage> {
   late final ChapterCacheStore _store =
       widget.cacheStore ?? ChapterCacheStore.instance;
   List<CachedBookSummary> _books = [];
+  Map<String, int>? _illustrationBytes;
   bool _loading = true;
   bool _openingBook = false;
   String? _error;
@@ -42,17 +79,61 @@ class _CachedBooksPageState extends State<CachedBooksPage> {
   BookTxtExport? _export;
   String? _exportBookId;
 
+  /// Owned above the shell branch so switching the presentation style moves
+  /// the same content element (and its scroll/export state) between the
+  /// classic AppBar shell and the archive header.
+  final _contentKey = GlobalKey(debugLabel: 'cached-books-content');
+  final _anchor = CacheListAnchor(debugLabel: 'cached-books');
+  bool? _layoutClassic;
+  bool? _appliedClassic;
+
   @override
   void initState() {
     super.initState();
     _store.changes.addListener(_reload);
+    _store.offlineImageChanges.addListener(_reload);
     _reload();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final classic = AppUiScope.isClassic(context);
+    final previous = _layoutClassic;
+    _layoutClassic = classic;
+    if (previous == null || previous == classic) return;
+    // Capture the old row before this build replaces the list. Restoring waits
+    // for the new layout, when row heights and maxScrollExtent are known.
+    final content = _contentKey.currentContext;
+    if (content != null) {
+      _anchor.capture(content, _books.map((item) => 'book:${item.book.id}'));
+    }
+    _restoreAnchorAfterLayout();
+  }
+
+  /// The scope notifies before the page rebuilds, so the first post-frame
+  /// callback can still see the old list. Wait until this page has actually
+  /// built the target style, then restore into the new ScrollPosition.
+  void _restoreAnchorAfterLayout() {
+    final target = _layoutClassic;
+    if (target == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _layoutClassic != target) return;
+      if (_appliedClassic != target) {
+        _restoreAnchorAfterLayout();
+        return;
+      }
+      final content = _contentKey.currentContext;
+      if (content != null) _anchor.restore(content);
+    });
   }
 
   @override
   void dispose() {
     _store.changes.removeListener(_reload);
-    // 离开页面就不该再有后台导出：没有界面报告结果的成功等于骗人。
+    _store.offlineImageChanges.removeListener(_reload);
+    _anchor.dispose();
+    // 取文阶段离开页面会中止导出；写入阶段由 PopScope 留在页面等待结果。
     _export?.removeListener(_onExportChanged);
     _export?.dispose();
     _export = null;
@@ -64,8 +145,18 @@ class _CachedBooksPageState extends State<CachedBooksPage> {
     try {
       final books = await _store.books();
       if (!mounted || generation != _generation) return;
+      Map<String, int>? illustrationBytes;
+      try {
+        illustrationBytes = await _store.offlineIllustrationBytes(
+          books.map((item) => item.book.id),
+        );
+      } catch (_) {
+        // An unreadable illustration store must not hide cached chapters.
+      }
+      if (!mounted || generation != _generation) return;
       setState(() {
         _books = books;
+        _illustrationBytes = illustrationBytes;
         _loading = false;
         _error = null;
       });
@@ -80,24 +171,14 @@ class _CachedBooksPageState extends State<CachedBooksPage> {
   }
 
   Future<void> _clear([CachedBook? book]) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showSettingsConfirmDialog(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(book == null ? '清空全部章节缓存' : '删除这本书的缓存'),
-        content: const Text('只清理缓存正文与目录，阅读历史和排版设置会保留。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
+      title: book == null ? '清空全部章节缓存' : '删除这本书的缓存',
+      message: '清理缓存正文、插图和目录。阅读历史和排版设置会保留。',
+      confirmLabel: '删除',
+      destructive: true,
     );
-    if (confirmed != true || !mounted) return;
+    if (!confirmed || !mounted) return;
     try {
       await _store.clear(bookId: book?.id);
     } catch (_) {
@@ -137,16 +218,67 @@ class _CachedBooksPageState extends State<CachedBooksPage> {
     return [for (final volume in volumes) ...volume];
   }
 
-  /// Starts the whole-book export of one cached book. Only one runs at a time,
-  /// and a second tap on any row cancels it instead of starting a second file.
+  Future<String> _loadExportChapter(
+    CachedBook book,
+    Chapter chapter, {
+    String? shuqiId,
+    required bool Function() isActive,
+  }) async {
+    if (!isActive()) throw StateError('导出已取消');
+    String? cachedBody;
+    try {
+      final cached = await _store.read(
+        bookId: book.id,
+        chapterId: chapter.itemId,
+      );
+      if (cached != null &&
+          exportChapterBody(cached, chapterTitle: chapter.title) != null) {
+        cachedBody = cached;
+      }
+    } catch (_) {
+      // Damaged or unavailable cache falls back only to its original source.
+    }
+    // Cache reads may outlive cancellation. Do not start a missing chapter's
+    // network request after this export has been cancelled or replaced.
+    if (!isActive()) throw StateError('导出已取消');
+    if (cachedBody != null) return cachedBody;
+    if (shuqiId == null) {
+      return (widget.exportChapterLoader ??
+          (chapter) => ApiClient.instance.contentText(chapter.itemId))(chapter);
+    }
+    return loadShuqiChapter(
+      shuqiId,
+      chapter,
+      loader: widget.exportShuqiChapterLoader,
+    );
+  }
+
+  /// Starts one whole-book export at a time. Its row can cancel fetching, but
+  /// must wait for the platform result once saving begins.
   void _startExport(CachedBook book) {
     if (_export != null) return;
-    final export = BookTxtExport(
-      directoryLoader: widget.exportDirectoryLoader ?? _loadExportDirectory,
-      // 取文只经 ApiClient：CRIT-005 要求业务请求都过它的 _get 漏斗。
-      chapterLoader:
-          widget.exportChapterLoader ??
-          (chapter) => ApiClient.instance.contentText(chapter.itemId),
+    final shuqiId = shuqiBookIdFromReaderId(book.id);
+    if (book.id.startsWith('shuqi:') && shuqiId == null) {
+      _snack('书旗缓存标识无效，请删除后重新缓存');
+      return;
+    }
+    late final BookTxtExport export;
+    export = BookTxtExport(
+      directoryLoader: (bookId) async {
+        final source = await (shuqiId == null
+            ? (widget.exportDirectoryLoader ?? _loadExportDirectory)(bookId)
+            : loadShuqiDirectory(shuqiId, loader: widget.exportShuqiTocLoader));
+        await ReaderChapterOrder.instance.load();
+        return ReaderChapterOrder.instance.chapters(bookId, source);
+      },
+      // Both sources reuse only their own readable cache; a fresh TOC includes
+      // new chapters, whose requests still pass through ApiClient's funnel.
+      chapterLoader: (chapter) => _loadExportChapter(
+        book,
+        chapter,
+        shuqiId: shuqiId,
+        isActive: () => identical(_export, export) && export.value.running,
+      ),
       sink: widget.exportSink ?? const PlatformTxtSink(),
     );
     export.addListener(_onExportChanged);
@@ -181,222 +313,382 @@ class _CachedBooksPageState extends State<CachedBooksPage> {
     );
   }
 
-  /// One cached book row: tap opens the reader, the trailing actions export and
-  /// clear. A running export turns its own button into progress and cancel.
-  Widget _bookTile(CachedBookSummary item) {
+  String _sourceLabel(CachedBook book) =>
+      book.id.startsWith('shuqi:') ? '书旗' : '番茄';
+
+  String _cacheSizes(int textBytes, int? imageBytes) {
+    final images = imageBytes == null
+        ? '插图大小暂不可用'
+        : '插图 ${formatCacheBytes(imageBytes)}';
+    return '正文 ${formatCacheBytes(textBytes)} · $images';
+  }
+
+  String _bookCacheSummary(CachedBookSummary item) {
+    final images = _illustrationBytes;
+    final imageBytes = images == null ? null : images[item.book.id] ?? 0;
+    return '${_sourceLabel(item.book)} · '
+        '${item.stats.chapterCount}/${item.book.chapters.length} 章\n'
+        '${_cacheSizes(item.stats.byteCount, imageBytes)}';
+  }
+
+  Color _deleteColor(BuildContext context) =>
+      HomePalette.of(context).eink ? Colors.black : ShelfTokens.deleteRed;
+
+  /// Export/delete actions shared by both presentations. Only colours, not
+  /// behaviour, differ: the export button keeps its key and shows progress,
+  /// with cancellation available until saving starts.
+  Widget _bookActions(
+    CachedBookSummary item, {
+    required Color muted,
+    required Color deleteColor,
+  }) {
     final bookId = item.book.id;
-    // _onExportChanged clears _exportBookId as soon as the export stops, so a
-    // row can only see a state here while that export is still running.
     final progress = _exportBookId == bookId ? _export?.value : null;
-    return Card(
-      margin: const EdgeInsets.only(bottom: 8),
-      child: ListTile(
-        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-        leading: Container(
-          width: 38,
-          height: 48,
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(6),
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (progress != null)
+          IconButton(
+            key: Key('cached_book_export_$bookId'),
+            tooltip: progress.writing ? '正在保存文件' : '取消导出',
+            onPressed: progress.canCancel ? _cancelExport : null,
+            icon: SizedBox.square(
+              dimension: 20,
+              child: CircularProgressIndicator(
+                value: progress.total == 0 || progress.writing
+                    ? null
+                    : progress.fraction,
+                strokeWidth: 2,
+              ),
+            ),
+          )
+        else
+          IconButton(
+            key: Key('cached_book_export_$bookId'),
+            tooltip: '导出 TXT 文件',
+            onPressed: _export == null ? () => _startExport(item.book) : null,
+            icon: Icon(LucideIcons.download, size: 20, color: muted),
           ),
-          child: const Icon(Icons.menu_book_outlined, size: 20),
+        IconButton(
+          tooltip: '删除《${item.book.title}》缓存',
+          onPressed: () => _clear(item.book),
+          icon: Icon(LucideIcons.trash, size: 20, color: deleteColor),
         ),
-        title: Text(
-          item.book.title,
-          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+      ],
+    );
+  }
+
+  Widget? _exportProgress(
+    CachedBookSummary item, {
+    required bool classic,
+    required Color color,
+  }) {
+    final bookId = item.book.id;
+    final progress = _exportBookId == bookId ? _export?.value : null;
+    if (progress == null) return null;
+    final key = Key('cached_book_export_progress_$bookId');
+    final label = progress.writing
+        ? '正在保存文件…'
+        : progress.total == 0
+        ? '导出中…'
+        : '导出 ${progress.completed}/${progress.total} 章';
+    if (classic) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: Text(
+            label,
+            key: key,
+            style: TextStyle(fontSize: 12, color: color),
+          ),
         ),
-        subtitle: Column(
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: AppText(
+          label,
+          key: key,
+          style: TextStyle(fontSize: 12, color: color),
+        ),
+      ),
+    );
+  }
+
+  /// Archive row: ContentPanel with the upstream archive row rhythm.
+  Widget _archiveBookCard(
+    CachedBookSummary item,
+    ColorScheme scheme,
+    Color deleteColor,
+  ) {
+    final progress = _exportProgress(
+      item,
+      classic: false,
+      color: scheme.primary,
+    );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: ContentPanel(
+        onTap: () => _open(item.book),
+        child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              '${item.stats.chapterCount}/${item.book.chapters.length} 章'
-              ' · ${formatCacheBytes(item.stats.byteCount)}',
-            ),
-            if (progress != null)
-              Text(
-                progress.total == 0
-                    ? '导出中…'
-                    : '导出 ${progress.completed}/${progress.total} 章',
-                key: Key('cached_book_export_progress_$bookId'),
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
-              ),
-          ],
-        ),
-        onTap: () => _open(item.book),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (progress != null)
-              IconButton(
-                key: Key('cached_book_export_$bookId'),
-                tooltip: '取消导出',
-                onPressed: _cancelExport,
-                icon: SizedBox.square(
-                  dimension: 20,
-                  child: CircularProgressIndicator(
-                    value: progress.total == 0 ? null : progress.fraction,
-                    strokeWidth: 2,
+            Row(
+              children: [
+                ArchiveIcon(LucideIcons.book_open, size: 21),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      AppText(
+                        item.book.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 7),
+                      AppText(
+                        _bookCacheSummary(item),
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.5,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              )
-            else
-              IconButton(
-                key: Key('cached_book_export_$bookId'),
-                tooltip: defaultTargetPlatform == TargetPlatform.iOS
-                    ? '导出 TXT 到「文件」'
-                    : '导出 TXT 到系统「下载」',
-                onPressed: _export == null
-                    ? () => _startExport(item.book)
-                    : null,
-                icon: const Icon(Icons.file_download_outlined),
-              ),
-            IconButton(
-              tooltip: '删除《${item.book.title}》缓存',
-              onPressed: () => _clear(item.book),
-              icon: const Icon(Icons.delete_outline),
+                const SizedBox(width: 12),
+                _bookActions(
+                  item,
+                  muted: scheme.onSurfaceVariant,
+                  deleteColor: deleteColor,
+                ),
+              ],
             ),
+            ?progress,
           ],
         ),
       ),
     );
   }
 
+  Widget _anchoredBook(CachedBookSummary item, Widget child) => KeyedSubtree(
+    key: _anchor.itemKey('book:${item.book.id}', title: item.book.title),
+    child: KeyedSubtree(
+      key: ValueKey('cached-book-row-${item.book.id}'),
+      child: child,
+    ),
+  );
+
+  /// Classic row: the original canvas settings card (38dp icon tile, 15sp
+  /// title, 12.5sp subtitle) with the same open/export/delete behaviour.
+  Widget _classicBookCard(CachedBookSummary item, HomePalette palette) {
+    final progress = _exportProgress(
+      item,
+      classic: true,
+      color: palette.accentText,
+    );
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: SettingsGroupCard(
+        showDividers: false,
+        children: [
+          SettingsRow(
+            icon: LucideIcons.book_open,
+            iconTile: true,
+            title: item.book.title,
+            subtitle: _bookCacheSummary(item),
+            onTap: () => _open(item.book),
+            trailing: _bookActions(
+              item,
+              muted: palette.muted,
+              deleteColor: _deleteColor(context),
+            ),
+          ),
+          ?progress,
+        ],
+      ),
+    );
+  }
+
+  /// The list padding follows the discrete style, not the animated theme
+  /// tokens: a style switch must settle the new indent in the same frame as
+  /// the list, or the post-frame anchor restore would land 8dp off once
+  /// `featurePadding` finishes animating between 20 and 12.
+  EdgeInsets _listPadding(BuildContext context) {
+    final classic = AppUiScope.isClassic(context);
+    final tokens = AppUiScope.presentationOf(context).tokens;
+    final media = MediaQuery.of(context);
+    return EdgeInsets.fromLTRB(
+      tokens.pageGutter,
+      media.padding.top + FrostedHeader.toolbarHeight + (classic ? 12 : 20),
+      tokens.pageGutter,
+      media.padding.bottom + 32,
+    );
+  }
+
+  Widget _body(ColorScheme scheme, {required bool classic}) {
+    if (_loading) return const Center(child: CircularProgressIndicator());
+    final count = _books.fold(0, (sum, item) => sum + item.stats.chapterCount);
+    final textBytes = _books.fold(0, (sum, item) => sum + item.stats.byteCount);
+    final imageBytes = _illustrationBytes?.values.fold(
+      0,
+      (sum, bytes) => sum + bytes,
+    );
+    final cacheSizes = _cacheSizes(textBytes, imageBytes);
+    final usage = imageBytes == null
+        ? cacheSizes
+        : '占用空间：${formatCacheBytes(textBytes + imageBytes)}\n$cacheSizes';
+    if (classic) {
+      if (_error case final error?) {
+        return CacheErrorState(message: error, onRetry: _reload);
+      }
+      if (_books.isEmpty) {
+        return const CacheEmptyState(
+          icon: LucideIcons.hard_drive_download,
+          title: '暂无缓存章节',
+          message: '阅读小说后会自动保存，详情页「下载」会保存整本；下载的章节不会被自动清理。',
+        );
+      }
+      final palette = HomePalette.of(context);
+      return ListView(
+        key: const ValueKey('cached-books-scroll'),
+        controller: _anchor.scroll,
+        padding: _listPadding(context),
+        children: [
+          CacheSummaryCard(
+            icon: LucideIcons.book_open,
+            title: '已缓存 ${_books.length} 本 · 共 $count 章',
+            subtitle: usage,
+          ),
+          const SizedBox(height: 12),
+          for (final item in _books)
+            _anchoredBook(item, _classicBookCard(item, palette)),
+        ],
+      );
+    }
+    if (_error case final error?) {
+      return ListView(
+        padding: featurePadding(context),
+        children: [
+          FeatureError(error),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: GlassTextButton(
+              onPressed: _reload,
+              child: const AppText('重试'),
+            ),
+          ),
+        ],
+      );
+    }
+    final deleteColor = _deleteColor(context);
+    return ListView(
+      key: const ValueKey('cached-books-scroll'),
+      controller: _anchor.scroll,
+      padding: _listPadding(context),
+      children: [
+        ArchiveSection(
+          title: '本地存储',
+          code: 'ARCHIVE / LOCAL STORAGE',
+          subtitle: _books.isEmpty
+              ? ''
+              : '已缓存 ${_books.length} 本 · 共 $count 章\n$usage',
+        ),
+        const SizedBox(height: 14),
+        AppText(
+          '已缓存正文与插图可离线阅读。清理缓存不会移出书架，也不会删除阅读进度。',
+          style: TextStyle(
+            fontSize: 13,
+            height: 1.7,
+            color: scheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 22),
+        if (_books.isEmpty)
+          const Padding(
+            padding: EdgeInsets.only(top: 8),
+            child: AppText(
+              '暂无缓存章节',
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+            ),
+          )
+        else
+          for (final item in _books)
+            _anchoredBook(item, _archiveBookCard(item, scheme, deleteColor)),
+        if (_books.isEmpty) ...[
+          const SizedBox(height: 10),
+          AppText(
+            '阅读小说后会自动保存，详情页「下载」会保存整本；下载的章节不会被自动清理。',
+            style: TextStyle(
+              fontSize: 13,
+              height: 1.7,
+              color: scheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final count = _books.fold(0, (sum, item) => sum + item.stats.chapterCount);
-    final bytes = _books.fold(0, (sum, item) => sum + item.stats.byteCount);
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('离线缓存'),
+    final classic = AppUiScope.isClassic(context);
+    _appliedClassic = classic;
+    final scheme = Theme.of(context).colorScheme;
+    final body = KeyedSubtree(
+      key: _contentKey,
+      child: _body(scheme, classic: classic),
+    );
+    final writing = _export?.value.writing == true;
+    final Widget page;
+    if (classic) {
+      final palette = HomePalette.of(context);
+      final disabled = _books.isEmpty;
+      page = ClassicFeaturePage(
+        title: '小说离线缓存',
         actions: [
           IconButton(
             tooltip: '清空全部缓存',
-            onPressed: _books.isEmpty ? null : () => _clear(),
-            icon: const Icon(Icons.delete_sweep_outlined),
+            onPressed: disabled ? null : () => _clear(),
+            icon: Icon(
+              LucideIcons.trash,
+              color: disabled
+                  ? palette.muted.withValues(alpha: 0.4)
+                  : _deleteColor(context),
+            ),
           ),
         ],
-      ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-          ? Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(_error!),
-                  TextButton(onPressed: _reload, child: const Text('重试')),
-                ],
-              ),
-            )
-          : _books.isEmpty
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(32),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 64,
-                      height: 64,
-                      decoration: BoxDecoration(
-                        color: Theme.of(context)
-                            .colorScheme
-                            .surfaceContainerHighest
-                            .withValues(alpha: 0.5),
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.download_for_offline_outlined,
-                        size: 32,
-                        color: Theme.of(context).colorScheme.outline,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    const Text(
-                      '暂无缓存章节',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      '阅读小说后会自动保存，详情页「下载」会保存整本；下载的章节不会被自动清理。',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : ListView(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  margin: const EdgeInsets.only(bottom: 12),
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.surface,
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                      color: Theme.of(context).colorScheme.outlineVariant,
-                      width: 0.6,
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 44,
-                        height: 44,
-                        decoration: BoxDecoration(
-                          color: Theme.of(
-                            context,
-                          ).colorScheme.primary.withValues(alpha: 0.12),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Icon(
-                          Icons.menu_book_outlined,
-                          color: Theme.of(context).colorScheme.primary,
-                          size: 22,
-                        ),
-                      ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '已缓存 ${_books.length} 本 · 共 $count 章',
-                              style: const TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              '占用空间：${formatCacheBytes(bytes)} · 点击可离线续读',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                for (final item in _books) _bookTile(item),
-              ],
-            ),
+        child: body,
+      );
+    } else {
+      page = ArchiveFeaturePage(
+        title: '小说离线缓存',
+        code: 'ARCHIVE / LOCAL STORAGE',
+        canPop: !writing,
+        actions: [
+          GlassIconButton(
+            icon: CupertinoIcons.trash,
+            label: '清空全部缓存',
+            onPressed: _books.isEmpty ? null : () => _clear(),
+          ),
+        ],
+        child: body,
+      );
+    }
+    return PopScope(
+      canPop: !writing,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _export?.value.writing == true) {
+          _snack('正在保存文件，请稍候');
+        }
+      },
+      child: page,
     );
   }
 }

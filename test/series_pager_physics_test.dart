@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:fqapp/pages/series_pager_physics.dart';
@@ -64,11 +64,7 @@ void main() {
     ) async {
       final controller = await pumpFeed(tester);
       // 官方 PagerSnapHelper：无论多快都只翻一页（默认弹簧会飞过多页）。
-      await tester.fling(
-        find.byType(PageView),
-        const Offset(0, -100),
-        8000,
-      );
+      await tester.fling(find.byType(PageView), const Offset(0, -100), 8000);
       await tester.pumpAndSettle();
       expect(controller.page, 1);
     });

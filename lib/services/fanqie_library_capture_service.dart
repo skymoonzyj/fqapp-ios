@@ -1,5 +1,4 @@
 import 'platform_channel.dart';
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
@@ -18,30 +17,11 @@ class FanqieLibraryCaptureService {
     bool? dark,
     bool eink = false,
   }) async {
-    if (request.isCancelled) return null;
-    void cancelLogin() {
-      // Native cancellation is best effort; the request guard below remains
-      // authoritative even if the platform closes late or has detached.
-      unawaited(() async {
-        try {
-          await _account.invokeMethod<void>('cancelLogin');
-        } catch (_) {
-          // Never publish the late Cookie or expose raw credential errors.
-        }
-      }());
-    }
-
-    if (!request.register(cancelLogin)) return null;
-    String? cookie;
-    try {
-      cookie = await Future.any<String?>([
-        _account.invokeMethod<String>('login', {'dark': dark, 'eink': eink}),
-        request.whenCancelled.then((_) => null),
-      ]);
-    } finally {
-      request.unregister(cancelLogin);
-    }
-    if (request.isCancelled || cookie == null || cookie.isEmpty) return null;
+    final cookie = await _account.invokeMethod<String>('login', {
+      'dark': dark,
+      'eink': eink,
+    });
+    if (cookie == null || cookie.isEmpty) return null;
     final run = _Collection(cookie, request, progress);
     return ApiClient.instance.withCancellation(request, run.collect);
   }

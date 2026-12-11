@@ -1,178 +1,179 @@
-## fqapp iOS 移植版
+<p align="center">
+  <img src="assets/images/app_logo.webp" width="120" alt="什锦铺">
+</p>
 
-本仓库基于 [ch6vip/fqapp](https://github.com/ch6vip/fqapp)，保存 iOS 移植源码和 macOS 自动续签工具，沿用 [GPL-3.0 许可证](LICENSE)。原项目的 Android、Flutter、Rust 与原生模块一并保留。
+<h1 align="center">什锦铺</h1>
 
-- **iOS 源码版本**：1.0.127（132），最低 iOS 16.0。
-- **IPA 下载**：[iOS 侧载预览安装包](https://github.com/skymoonzyj/fqapp-ios/releases/tag/ios-v1.0.127-build132)。这是未签名 IPA，需使用安装者自己的 Apple 账号重新签名后安装；安装说明和 SHA-256 校验文件随包提供。
-- **开发入口**：[iOS 构建与验证](scripts/README.md#ios-本地构建与来源证据)，包含模拟器构建、未签名设备归档和校验脚本。
-- **自动续签**：[macOS 工具源码与配置说明](tools/autorenew/README.md)。Mac 登录后在后台检查，签名剩余不足 48 小时时尝试续签，支持已配对 iPhone 的 USB 或局域网连接。
-- **交付状态**：已完成本地设备安装、首页启动和无线自动续签验证；仓库提供源码及侧载预览 IPA，尚未发布 TestFlight 或 App Store。IPA 从来源记录中的原始 iOS 设备归档封装，本次没有重新编译或在新设备安装。
-- **本地资料**：证书、描述文件、Apple 账号配置、设备标识、构建产物与实机日志不入库。旧提交历史保留在本地，本仓库从经过检查的完整源码快照开始；来源记录见 [SOURCE_PROVENANCE.json](SOURCE_PROVENANCE.json)。
+<p align="center">
+  <strong>让阅读和追剧，简单一点。</strong><br>
+  小说 · 听书 · 短剧 · 漫剧 · 漫画
+</p>
 
-下方保留原项目说明，其中 APK 下载与 Android 安装步骤指向上游项目。
+<p align="center">
+  <a href="https://github.com/ch6vip/novel-sound/releases/latest"><img src="https://img.shields.io/github/v/release/ch6vip/novel-sound?label=Release&color=E89B35" alt="最新版本"></a>
+  <img src="https://img.shields.io/badge/Android%20%7C%20Windows-087E8B" alt="支持 Android 和 Windows">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue" alt="GPL-3.0 开源协议"></a>
+</p>
+
+<p align="center">
+  <a href="#主要功能">主要功能</a> ·
+  <a href="#下载与安装">下载安装</a> ·
+  <a href="#常见问题">常见问题</a> ·
+  <a href="DEVELOPMENT.md">开发文档</a>
+</p>
 
 ---
 
+什锦铺是一款支持 **安卓和 Windows** 的开源阅读与影音应用。在线看故事，也能导入自己的电子书，把喜欢的作品和进度留在书架里。
+
+## 主要功能
+
+### 📖 看小说，听故事
+
+- 在线阅读小说，也能导入 TXT / EPUB 电子书。
+- 字体、字号、翻页方式随心调，支持深色、纯黑和墨水屏模式。
+- 支持系统朗读和真人有声书，可调倍速、定时停止、后台播放。
+
+### 🎬 追短剧，看漫画
+
+- 短剧、漫剧、漫画集中浏览，按作品名称或编号搜索。
+- 自动保存阅读和播放进度，下次打开接着看。
+
+### 📚 整理书架，离线慢慢看
+
+- 收藏喜欢的作品，分组整理，导出备份后可在新设备恢复。
+- 提前下载内容，没网时继续阅读或播放。
+
+## 下载与安装
+
+前往 [**下载最新版**](https://github.com/ch6vip/novel-sound/releases/latest) 获取安装包和更新说明。
+
+| 平台 | 系统要求 | 下载 |
+| --- | --- | --- |
+| 安卓 | Android 7.0 及以上 | [推荐安装包](https://github.com/ch6vip/novel-sound/releases/latest/download/app-arm64-v8a-release.apk) |
+| Windows | Windows 10 / 11，64 位 | [进入下载页](https://github.com/ch6vip/novel-sound/releases/latest) |
+
+- **安卓**：大多数手机选择推荐安装包；旧款 32 位设备使用[备用安装包](https://github.com/ch6vip/novel-sound/releases/latest/download/app-armeabi-v7a-release.apk)。
+- **Windows**：下载 Windows 压缩包，完整解压后打开 `fqapp.exe`，保留同目录的其他文件。更多用法见 [Windows 说明](WINDOWS.md)。
+
+Linux / Arch 社区移植正在推进，见 [#308](https://github.com/ch6vip/novel-sound/issues/308)。目前没有正式的 Linux、iPhone 或 Mac 安装包。
+
+### 开始使用
+
+1. **找作品**：在首页浏览，或搜索作品名称、编号。
+2. **导入自己的书**：在书架菜单选择「导入图书」，打开 TXT / EPUB 文件。
+3. **下载小说**：在作品详情点「下载」，在「我的 → 离线缓存」管理已下载内容。
+
+看小说时点击屏幕中间，可以调整阅读设置。主题和听书选项在「我的 → 设置」；经典主题点击右上角齿轮。
+
+## 常见问题
+
+<details>
+<summary><b>没网也能用吗？</b></summary>
+
+可以看已导入的电子书、读已缓存的章节、播放已下载的媒体。只有已下载完成的内容才能离线使用，搜索和获取新内容仍需要联网。启动时可选择「离线阅读」。
+
+</details>
+
+<details>
+<summary><b>一直加载、搜索失败或播放不了，怎么办？</b></summary>
+
+先检查网络，换个网络或重启应用再试。在线内容依赖第三方服务，对方调整或网络波动可能导致暂时不可用。
+
+持续失败请[反馈问题](https://github.com/ch6vip/novel-sound/issues)，附上应用版本、设备型号、作品名称或编号，以及错误截图。
+
+</details>
+
+<details>
+<summary><b>使用代理或广告过滤时提示设备注册连接失败，重试无效？</b></summary>
+
+首次使用在线内容时，应用需要通过 HTTPS 连接 `log.snssdk.com:443` 完成上游设备注册。部分广告过滤规则会把该域名归为日志服务并拒绝连接；在规则未改变时，重复点击重试仍会失败。该提示也可能由 DNS、连接或上游服务异常引起，不能仅凭 TLS 错误断定被拦截。
+
+无需关闭代理、TUN/VPN 或全部广告过滤。先在代理／DNS 过滤工具中查看该域名的请求记录；如果明确命中拒绝规则，仅为 **`log.snssdk.com`** 添加允许例外，优先于拒绝规则，并继续使用你选择的出口。不要放行整个 `snssdk.com` 域名族。
+
+对于 Clash / Mihomo，将精确域名规则插入现有 `rules` 列表并置于广告拒绝规则之前，策略选用你已有的适用出口。支持 `prepend` 规则扩展的客户端（如 Clash Verge Rev）也可按下例配置；**仅在你希望该域名直连时**使用 `DIRECT`：
+
+```yaml
+prepend:
+  - DOMAIN,log.snssdk.com,DIRECT
+```
+
+若该域名需要经代理连接，把 `DIRECT` 换成你已有的代理策略组名称；请勿照抄他人的代理端口。保存并应用配置后，确认该规则位于广告拒绝规则之前，再回应用点击重试。DNS 层过滤也需要在对应工具中添加精确域名例外。
+
+应用按配置使用网络出口，不会自动改写过滤规则、绕过显式代理、忽略证书校验或把失败的 HTTPS 降为 HTTP。若允许后仍失败，请反馈应用版本、失败时间及脱敏后的域名／命中规则；不要公开代理订阅、凭据、完整签名 URL 或设备标识。已导入／缓存的内容仍可离线阅读。
+
+</details>
+
+<details>
+<summary><b>换设备怎么搬书架和进度？</b></summary>
+
+在「我的 → 备份与导入」导出备份文件，传到新设备后选择「从备份文件恢复」，预览并确认。
+
+也可以在「我的 → 备份与导入 → 多端同步」选择 WebDAV，填写 HTTPS 地址和凭据，选择目录并预览后保存。其他设备选择同一个目录。关闭自动同步后，可以在此页点「立即同步」。多端同步合并番茄收藏、阅读播放记录和已看剧集。坚果云等缺少强 ETag 的服务请选择「WebDAV 兼容模式」，并让所有设备使用同一模式和目录。
+
+本地备份文件包含收藏、书架分组、已保存的阅读和播放进度、已看剧集、书签和划线。书签和划线随本地文件恢复，WebDAV 同步范围保持不变。导出前先退出阅读或暂停播放，让进度保存。本地电子书文件请单独保留，下载缓存、阅读时长和设置也不在备份内。
+
+</details>
+
+<details>
+<summary><b>系统朗读没有声音？</b></summary>
+
+检查媒体音量，并确认设备安装了语音引擎和中文音色。在「设置 → 听书 → 系统朗读」选择可用语音；Windows 用户可在系统语音设置中安装中文音色。
+
+</details>
+
+## 参与与支持
+
+使用中遇到问题，或有想要的功能，欢迎[提交反馈](https://github.com/ch6vip/novel-sound/issues)。想一起改进项目，可以查看[贡献指南](CONTRIBUTING.md)和[开发文档](DEVELOPMENT.md)。
+
+### 🤝 QQ 交流群
+
+欢迎加入 **什锦铺** 交流群，分享使用心得、交流问题。用 QQ 扫码，或搜索群号 **726870896** 加入。
+
 <p align="center">
-  <img src="assets/images/app_logo.webp" width="120" height="120" alt="fqapp Logo">
+  <a href=".github/qq-group.jpg">
+    <img src=".github/qq-group.jpg" width="320" alt="QQ 交流群：什锦铺，群号 726870896">
+  </a>
 </p>
 
-<h1 align="center">fqapp</h1>
+### ❤️ 赞助
+
+如果什锦铺让你的阅读和追剧更方便，欢迎点个 [⭐ Star](https://github.com/ch6vip/novel-sound/stargazers)。也可以通过[爱发电](https://afdian.com/a/ch6vip)、微信或支付宝请作者喝杯咖啡，支持后续更新。
 
 <p align="center">
-  <strong>内容聚合客户端</strong><br>
-  小说 · 短剧 · 漫剧 · 漫画 · 听书，签名 / 解密 / 缓存全部在手机本地完成
-</p>
-
-<p align="center">
-  <a href="#-功能一览">功能一览</a> ·
-  <a href="#-下载与安装">下载与安装</a> ·
-  <a href="#-快速上手">快速上手</a> ·
-  <a href="#-常见问题">常见问题</a> ·
-  <a href="#-支持作者">支持作者</a> ·
-  <a href="DEVELOPMENT.md">开发者文档</a>
-</p>
-
-<p align="center">
-  <a href="https://github.com/ch6vip/fqapp/releases/latest">
-    <img alt="Release" src="https://img.shields.io/github/v/release/ch6vip/fqapp?color=EF5038&label=Release&logo=github">
-  </a>
-  &nbsp;
-  <a href="https://github.com/ch6vip/fqapp/releases">
-    <img alt="Downloads" src="https://img.shields.io/github/downloads/ch6vip/fqapp/total?color=14B8A6&label=Downloads&logo=github">
-  </a>
-  &nbsp;
-  <img alt="Platform" src="https://img.shields.io/badge/Platform-Android%207.0%2B%20%C2%B7%20arm64%2Farmv7-3DDC84?logo=android&logoColor=white">
-  &nbsp;
-  <a href="LICENSE">
-    <img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-blue">
-  </a>
-  &nbsp;
-  <a href="https://github.com/ch6vip/fqapp/stargazers">
-    <img alt="Stars" src="https://img.shields.io/github/stars/ch6vip/fqapp?style=social">
+  <a href=".github/wechat.png">
+    <img src=".github/wechat.png" width="640" alt="赞助什锦铺：微信支付和支付宝收款码">
   </a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/ch6vip/fqapp/releases/latest">
-    <img alt="下载 APK" height="44" src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-APK-3DDC84?style=for-the-badge&logo=android&logoColor=white">
-  </a>
-</p>
+点击图片可查看原图，方便扫码。
 
-> ⚠️ **免责声明**：本项目仅供学习与研究交流，不内置、不分发任何内容资源；在线内容均来自第三方公开接口，版权归原权利方所有。本项目与内容提供方无关联，未获其授权；使用产生的一切后果由使用者自行承担，如有侵权请联系删除。
+## 👥 贡献者
 
----
+感谢每一位参与改进什锦铺的朋友。
 
-## 📖 功能一览
+<a href="https://github.com/ch6vip/novel-sound/graphs/contributors">
+  <img src=".github/contributors.svg" alt="贡献者">
+</a>
 
-| 功能 | 说明 |
-|---|---|
-| 📖 小说阅读 | 图文正文与插图、左右分页或上下滚动、排版与字体导入、亮度调节、段评、离线缓存 |
-| 🎬 短剧 / 漫剧 | 自动连播、倍速、上下集与快进快退、全屏方向自适应、进度续看 |
-| 🖼 漫画 | 竖向连续阅读、章节目录、单图重试、点击放大、阅读位置恢复 |
-| 🎧 听书 | 智能朗读与真人讲书、边听边读字幕、关联作品、定时关闭、倍速、自动下一章、进度续听 |
-| 🗣 系统朗读 | 小说与本地 TXT/EPUB 正文朗读、已安装 TTS 引擎选择（如 MultiTTS）、语速设置、从本段听、自动下一章 |
-| 🔍 搜索与发现 | 关键词 / 作品 ID 搜索、搜索联想词与热搜、排行榜、作者主页、书评 |
-| 📋 详情 | 封面、分类、完结状态、字数、评分、标签、简介、目录预览、书评、关联作品 |
-| 🕘 历史与书架 | 阅读/播放进度自动记录，续读续看；离线缓存管理 |
-| ⬇️ 下载 | 整本缓存、批量缓存后续章节，下载内容不受自动清理影响 |
+## Star History
 
-## ⬇️ 下载与安装
+<a href="https://www.star-history.com/?repos=ch6vip%2Fnovel-sound&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=ch6vip%2Fnovel-sound&type=date&theme=dark&legend=top-left">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=ch6vip%2Fnovel-sound&type=date&legend=top-left">
+    <img src="https://api.star-history.com/chart?repos=ch6vip%2Fnovel-sound&type=date&legend=top-left" alt="什锦铺 Star History">
+  </picture>
+</a>
 
-### 设备要求
+## 致谢与许可
 
-- Android 7.0（API 24）及以上，**arm64-v8a** 或 **armeabi-v7a**（32 位）设备。32 位包面向老款电子书等旧设备，两个包功能相同。
-- 需要网络：在线内容实时从上游获取，App 本身不内置任何内容。
-- 不需要 root。
+感谢 [Wenku8 界面项目](assets/licenses/wenku8/PORTING.md)与 [LINUX DO](https://linux.do/) 社区。
 
-### 获取安装包
+App 本体采用 [GPL-3.0](LICENSE) 开源协议，Copyright © 2026 ch6vip。
 
-**推荐：[GitHub Releases](https://github.com/ch6vip/fqapp/releases/latest)** —— 下载最新发布版的
-`fqapp-<版本>-arm64.apk`（64 位设备）或 `fqapp-<版本>-armv7.apk`（32 位旧设备），同一发布页附 `SHA256SUMS` 与 `verify-report.json`（签名、16 KiB 对齐等
-8 项校验的原始报告），可自行核对。
+核心以预编译二进制随仓分发，源码不公开。九份成品库（含 iOS 真机与两种模拟器架构）直接存放在 [prebuilt/core](prebuilt/core/)，文件名中的版本对应 App 版本。本地构建直接使用仓内成品，不需要 Rust 工具链或私仓权限；FRB 生成的 Dart 绑定仍是开源壳的一部分。iOS 未签名 IPA 与模拟器验证见 [IOS.md](IOS.md)。今后的代码贡献限于 App 壳与本仓公开的原生适配，见[贡献指南](CONTRIBUTING.md)。第三方组件仍按各自许可与署名分发。
 
-其他方式：
+在线内容来自第三方，版权归各自权利人。本项目与内容提供方无隶属关系，不托管作品，不绕过付费或访问权限。
 
-1. **GitHub Actions 云端构建**：打开仓库的 [Actions → Android APK](https://github.com/ch6vip/fqapp/actions/workflows/android-apk.yml)，点击 **Run workflow** 运行一次构建；成功后在本次运行的 **Artifacts** 中下载 `fqapp-arm64-运行编号`（64 位）或 `fqapp-armv7-运行编号`（32 位），解压得到对应 APK（同样附带校验报告；**产物仅保留 14 天**，需要长期留存请用 Releases）。
-2. **本地构建**：需要 Flutter / Rust / Android NDK 工具链，步骤见 [DEVELOPMENT.md](DEVELOPMENT.md)。
-
-> **在 fork 中构建**：正式签名的密钥只对上游仓库可用，fork 出来的构建拿不到它。此时工作流
-> 会自动改为产出**未签名**包并在日志里给出警告，其余校验（16 KiB 对齐、原生库完整性）照常
-> 执行。未签名包只能全新安装，无法覆盖安装到正式签名版本之上，也不能作为正式发布包。
-
-### 安装与首次启动
-
-1. 安装 APK（直接点击安装，或 `adb install fqapp-<版本>-arm64.apk` / `adb install fqapp-<版本>-armv7.apk`）。
-2. 首次启动时 App 自动完成初始化：部署运行资源 → 启动本地核心并注册设备 → 健康检查通过后进入主界面。首次请保持联网。
-3. 之后即可随时离线打开 App，阅读已缓存的内容。
-
-> ⚠️ **签名与升级**：正式签名与调试签名的包**不能互相覆盖安装**。Releases 与 Actions 产出的 release 包使用正式签名；从旧签名版本（v1.0.17 及更早）升级需要**先卸载**再安装，卸载会同时清除阅读历史与缓存。同签名版本可直接覆盖升级。
-
-## 🚀 快速上手
-
-### 找内容
-
-- **首页**：推荐流混排小说、短剧、漫剧、漫画、听书，可下拉刷新；推荐不可用时自动回退分类搜索。
-- **搜索**：支持关键词与作品 ID 两种方式——输入 15–20 位纯数字自动按 ID 查找，也可用 `id:作品ID` 显式查询；结果按综合、小说、短剧、漫剧、漫画、听书分栏展示，可先选分类再搜，同页更换关键词保留分类。关键词结果支持 8 分/9 分及以上筛选（仅筛选已加载结果，未知评分不计入），可切换并记住封面宫格或无封面列表。输入时有联想词，空查询显示热搜词。
-
-### 读小说
-
-- 左右分页与上下滚动两种翻页方式；正文两端对齐、首行缩进。阅读信息默认简洁（底部时间与全书进度），排版设置中可切换详细信息或关闭。
-- 分页翻过本章最后一页直接进入下一章正文，反向翻页进入上一章末页；有评论数据时，可从阅读菜单查看本章评论。
-- 排版面板实时调整字号、字重、字距、行距、段距、边距与阅读背景（四种主题），设置自动保存。
-- 支持导入自定义字体（TTF/OTF/TTC，单文件不超过 32 MB）。
-- 亮度可手动调节或跟随系统，只影响阅读界面，退出或切后台自动恢复。
-- 有段评的段落会在行内显示评论数气泡，点击查看该段评论。
-- 点击正文中央呼出菜单：目录（可搜索、倒序、定位当前章）、排版、缓存。
-
-### 看短剧 / 漫剧
-
-- 自动连播：一集播完自动下一集；支持选集、上下集、快进快退 10 秒和全屏。
-- 0.75–2 倍速可保存；长按画面临时 2 倍速。
-- 全屏方向按视频比例自适应（横屏剧集横屏、竖屏剧集竖屏），也可锁定方向。
-- 播放进度自动记录，随时续看。
-- 有关联数据的作品在选集和详情页提供「同系列」入口，可切换到其他季的详情与选集；未上线作品标记为暂不可播放。
-
-### 听书
-
-- 智能朗读与真人讲书两种模式，多个音色可切换，切换时保留播放位置。
-- 智能朗读的「边听边读」打开正文阅读器；开启阅读设置中的听书跟随翻页后，按播放进度估算翻页并跟随章节。真人录音保留同步字幕，当前句高亮；没有字幕时显示明确提示。
-- 返回或浏览其他页面继续听书，底部控制条可以回到听书页、暂停或主动关闭。重开同一作品复用当前播放；手动选章节或「从本段听」按指定位置开始。打开其他音视频时暂停原播放。
-- 支持后台继续播放（可在设置中开关）与通知栏播放控制；断开耳机或蓝牙时自动暂停。
-- 定时关闭（15/30/60 分钟）、倍速、上下章、进度拖动与 ±15 秒快退快进。
-- 播放进度与音色选择自动保存，重新进入续听。
-
-### 看漫画
-
-- 竖向连续阅读，按章节切换；图片按需加载，单张失败可重试，点图可放大。
-- 用「图片序号 + 图片内位置」记录进度，图片加载改变高度后仍保持续读位置。
-
-### 缓存与离线
-
-- 详情页「下载」一键缓存整本（从续读位置起，进度显示在底栏）；阅读器「缓存」面板可批量下载后续 20/50/100 章。
-- 自动缓存有上限（500 章或 80 MB，超出后清理最久未读的章节）；**「下载」缓存的内容不受此限制**，一直保留到手动删除。
-- 书架页右上角「离线缓存」可直接打开已缓存书籍，不依赖网络。
-- 设置 → 数据 → 章节缓存：查看占用、删除单本或清空全部。
-
-## ❓ 常见问题
-
-**Q：启动时一直停在初始化 / 健康检查失败？**
-首次启动需要联网完成设备注册，请检查网络后重试；运行状态可在「我的 → 服务状态」查看。
-
-**Q：正文显示乱码 / 视频解密失败？**
-多为设备注册过期：清除应用数据后重新打开，App 会自动重新注册设备（注意：清除应用数据会同时清除阅读历史与缓存）。
-
-**Q：搜索、详情或播放突然失败？**
-内容全部来自上游接口，上游调整或网络波动都会临时影响，可稍后重试。本项目没有自己的服务器，无法绕过上游的临时变更。
-
-**Q：下载的内容保存在哪？**
-保存在应用私有目录，不进入相册等公共空间；在应用内「设置 → 数据 → 章节缓存」管理。
-
-**Q：换手机怎样迁移收藏和进度？**
-先退出阅读或暂停播放，在「设置 → 数据 → 备份与恢复」导出 JSON 文件，传到新手机后在同一页面选择文件，核对预览并确认合并。支持在线作品的收藏、阅读/播放进度和已看剧集；已有收藏和进度保留本机记录，已看剧集取并集，可重复导入。文件不包含本地 TXT/EPUB 书籍及其进度、下载缓存、阅读时长、划线和应用设置；本地书籍请另行保留原文件。暂不提供 WebDAV 同步。
-
-请保留原备份文件。导入过程不清理历史，但应用后续日常保存仍沿用原规则：历史超过 100 条时，保留最近约 50 条；收藏不受此历史清理影响。
-
-**Q：需要登录或付费吗？**
-不需要。App 没有登录、支付等任何账号功能。
-
+书架、进度和缓存保存在设备上。如开启 AI 校对或云端同步，相关内容会发送到你选择的服务，使用前请阅读应用内说明。

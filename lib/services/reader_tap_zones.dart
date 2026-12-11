@@ -23,7 +23,15 @@ enum ReaderTapZoneAction {
   nextChapter('下一章'),
 
   /// 打开目录。
-  toc('目录');
+  toc('目录'),
+  previousParagraph('朗读上一段'),
+  nextParagraph('朗读下一段'),
+  bookmark('添加书签'),
+  editContent('编辑内容'),
+  toggleReplacement('替换开关'),
+  search('搜索'),
+  syncProgress('同步进度'),
+  toggleNarration('朗读暂停/继续');
 
   const ReaderTapZoneAction(this.label);
 
@@ -31,16 +39,16 @@ enum ReaderTapZoneAction {
   final String label;
 }
 
-/// 默认九宫格：与历史行为一致——左列上一页、中列菜单、右列下一页。
+/// 默认九宫格遵循固定 legado 快照；已保存的九宫格保持原配置。
 const List<ReaderTapZoneAction> defaultReaderTapZones = [
   ReaderTapZoneAction.prevPage,
-  ReaderTapZoneAction.menu,
+  ReaderTapZoneAction.prevPage,
   ReaderTapZoneAction.nextPage,
   ReaderTapZoneAction.prevPage,
   ReaderTapZoneAction.menu,
   ReaderTapZoneAction.nextPage,
   ReaderTapZoneAction.prevPage,
-  ReaderTapZoneAction.menu,
+  ReaderTapZoneAction.nextPage,
   ReaderTapZoneAction.nextPage,
 ];
 
@@ -58,6 +66,21 @@ const List<ReaderTapZoneAction> oneHandReaderTapZones = [
   ReaderTapZoneAction.nextPage,
 ];
 
+/// 全屏翻页九宫格：只有正中一格是菜单，其余八格全部下一页。
+/// 来自 #147 报告人附的图：单手使用时点屏幕下半部分（乃至除正中外的
+/// 任何位置）都翻页，只有正中区域才打开菜单。
+const List<ReaderTapZoneAction> fullscreenReaderTapZones = [
+  ReaderTapZoneAction.nextPage,
+  ReaderTapZoneAction.nextPage,
+  ReaderTapZoneAction.nextPage,
+  ReaderTapZoneAction.nextPage,
+  ReaderTapZoneAction.menu,
+  ReaderTapZoneAction.nextPage,
+  ReaderTapZoneAction.nextPage,
+  ReaderTapZoneAction.nextPage,
+  ReaderTapZoneAction.nextPage,
+];
+
 /// 把九宫格规整为 9 个合法动作；长度不对或含未知值时回落默认。
 /// 接受动作本身（内存里的九宫格）与动作名（持久化读回的字符串）。
 List<ReaderTapZoneAction> normalizeReaderTapZones(List<Object?>? raw) {
@@ -68,9 +91,10 @@ List<ReaderTapZoneAction> normalizeReaderTapZones(List<Object?>? raw) {
   for (final item in raw) {
     final action = switch (item) {
       ReaderTapZoneAction action => action,
-      String name => ReaderTapZoneAction.values
-          .where((value) => value.name == name)
-          .firstOrNull,
+      String name =>
+        ReaderTapZoneAction.values
+            .where((value) => value.name == name)
+            .firstOrNull,
       _ => null,
     };
     if (action == null) {
@@ -104,12 +128,8 @@ ReaderTapZoneAction readerTapZoneActionAt({
   required double height,
 }) {
   final normalized = normalizeReaderTapZones(zones);
-  final column = width <= 0
-      ? 1
-      : ((dx / width) * 3).floor().clamp(0, 2);
-  final row = height <= 0
-      ? 1
-      : ((dy / height) * 3).floor().clamp(0, 2);
+  final column = width <= 0 ? 1 : ((dx / width) * 3).floor().clamp(0, 2);
+  final row = height <= 0 ? 1 : ((dy / height) * 3).floor().clamp(0, 2);
   return normalized[row * 3 + column];
 }
 

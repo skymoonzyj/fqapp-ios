@@ -1,17 +1,12 @@
 import Flutter
 import UIKit
 import XCTest
-@testable import Runner
 
-final class RunnerTests: XCTestCase {
-  @MainActor
-  func testAwakeOwnersDoNotReleaseEachOther() {
-    let coordinator = AwakeCoordinator.shared
-    coordinator.set(ownerID: "reader-test", enabled: true)
-    coordinator.set(ownerID: "player-test", enabled: true)
-    coordinator.set(ownerID: "reader-test", enabled: false)
-    XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
-    coordinator.set(ownerID: "player-test", enabled: false)
-    XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+class RunnerTests: XCTestCase {
+
+  func testExample() {
+    // If you add code to the Runner application, consider adding tests here.
+    // See https://developer.apple.com/documentation/xctest for more information about using XCTest.
   }
+
 }

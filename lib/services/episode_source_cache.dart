@@ -8,13 +8,20 @@ class EpisodeVariant {
   final String name;
   final String url;
   final String keyHex;
+
+  /// Raw decoded height. It is metadata, not the quality tier for portrait
+  /// video (for example, a 720P portrait stream is usually 720x1280).
   final int height;
+
+  /// Quality tier expressed as the decoded short edge. Zero means unknown.
+  final int qualityHeight;
 
   const EpisodeVariant({
     required this.name,
     required this.url,
     required this.keyHex,
     required this.height,
+    this.qualityHeight = 0,
   });
 }
 
@@ -27,10 +34,36 @@ class EpisodeSource {
   /// only offered one stream — the quality row is hidden then.
   final List<EpisodeVariant> variants;
 
-  const EpisodeSource(this.url, [this.keyHex = '', this.variants = const []]);
+  /// 服务端分集方向（官方 `VideoInfo.vertical`），随取流响应下发。
+  /// `null` = 该响应没有这个字段（旧后端、离线缓存）；播放页把 null 与
+  /// false 一样当作「不竖屏」，保留「全屏观看」。
+  final bool? vertical;
 
-  EpisodeSource withVariant(EpisodeVariant variant) =>
-      EpisodeSource(variant.url, variant.keyHex, variants);
+  /// Backend request sequence used to correlate the Rust source trace.
+  final String? sourceTraceId;
+
+  /// 这一档的流编码,由 Rust 核心标注(issue #466)。`''` = 正常可解码;
+  /// `bytevc2` = 只有自带转码器的客户端能播(核心只在请求带 `transcode=1`
+  /// 时才可能回这个值)。判定与转码见 `bytevc2_transcode.dart`。
+  final String codec;
+
+  const EpisodeSource(
+    this.url, [
+    this.keyHex = '',
+    this.variants = const [],
+    this.vertical,
+    this.sourceTraceId,
+    this.codec = '',
+  ]);
+
+  EpisodeSource withVariant(EpisodeVariant variant) => EpisodeSource(
+    variant.url,
+    variant.keyHex,
+    variants,
+    vertical,
+    sourceTraceId,
+    codec,
+  );
 
   factory EpisodeSource.fromResponse(Map<String, dynamic> response) {
     final data = response['data'] is Map
@@ -64,18 +97,88 @@ class EpisodeSource {
             vUri.host.isEmpty) {
           continue;
         }
+        final parsedQuality = int.tryParse('${row['quality_height'] ?? ''}');
         variants.add(
           EpisodeVariant(
             name: name,
             url: vUrl,
             keyHex: key,
             height: int.tryParse('${row['height'] ?? ''}') ?? 0,
+            qualityHeight: parsedQuality != null && parsedQuality > 0
+                ? parsedQuality
+                : 0,
           ),
         );
       }
     }
-    return EpisodeSource(url, (data['key_hex'] ?? '').toString().trim(), variants);
+    final traceId =
+        '${response['source_trace_id'] ?? data['source_trace_id'] ?? ''}'
+            .trim();
+    return EpisodeSource(
+      url,
+      (data['key_hex'] ?? '').toString().trim(),
+      variants,
+      _verticalOf(data['vertical'] ?? response['vertical']),
+      traceId.isEmpty ? null : traceId,
+      '${data['codec'] ?? response['codec'] ?? ''}'.trim(),
+    );
   }
+}
+
+final _qualityName = RegExp(r'(4K|2K|\d{3,4}P)', caseSensitive: false);
+
+/// Best-effort recovery for records written before `qualityHeight` existed.
+/// Portrait dimensions and encoded names are safe to map; ambiguous raw
+/// heights remain unknown.
+int? legacyDramaQualityHeight({
+  required int rawHeight,
+  required String variantName,
+}) {
+  final match = _qualityName.firstMatch(variantName.trim());
+  if (match != null) {
+    final token = match.group(1)!.toUpperCase();
+    if (token == '2K') return 1440;
+    if (token == '4K') return 2160;
+    final parsed = int.tryParse(token.substring(0, token.length - 1));
+    if (parsed != null && parsed > 0) return parsed;
+  }
+  return switch (rawHeight) {
+    1920 => 1080,
+    1280 => 720,
+    960 => 540,
+    854 => 480,
+    640 => 360,
+    1080 || 720 || 480 => rawHeight,
+    _ => null,
+  };
+}
+
+/// The rendition to try after [failed] could not start: the next lower one
+/// with a different stream, else the next higher one. Null when [failed] is
+/// not listed or no other stream exists.
+EpisodeVariant? fallbackVariant(List<EpisodeVariant> variants, String failed) {
+  final index = variants.indexWhere((variant) => variant.name == failed);
+  if (index < 0) return null;
+  final url = variants[index].url;
+  for (final variant in variants.skip(index + 1)) {
+    if (variant.url != url) return variant;
+  }
+  for (final variant in variants.take(index).toList().reversed) {
+    if (variant.url != url) return variant;
+  }
+  return null;
+}
+
+/// Lenient `vertical` decoding for the backend response.
+bool? _verticalOf(dynamic value) {
+  if (value is bool) return value;
+  if (value is num) return value != 0;
+  if (value is String) {
+    final text = value.trim().toLowerCase();
+    if (text == 'true' || text == '1') return true;
+    if (text == 'false' || text == '0') return false;
+  }
+  return null;
 }
 
 enum EpisodeSourceOrigin {
@@ -100,7 +203,13 @@ class EpisodeSourceCache {
   static const timeToLive = Duration(minutes: 2);
   static const capacity = 2;
 
-  final Future<EpisodeSource> Function(Chapter) _loader;
+  /// [prefetch] is true only for speculative work started by [prefetch]; the
+  /// loader forwards it so the fetch can carry an explicit local purpose.
+  final Future<EpisodeSource> Function(
+    Chapter chapter, {
+    required bool prefetch,
+  })
+  _loader;
   final Duration Function() _now;
   final _ready = <String, _SourceEntry>{};
   final _pending = <String, _SourceEntry>{};
@@ -149,7 +258,7 @@ class EpisodeSourceCache {
     }
     final entry = _SourceEntry(_now(), prefetch);
     _pending[id] = entry;
-    entry.future = Future.sync(() => _loader(chapter)).then(
+    entry.future = Future.sync(() => _loader(chapter, prefetch: prefetch)).then(
       (source) {
         if (!_disposed && identical(_pending[id], entry)) {
           _pending.remove(id);

@@ -1,205 +1,456 @@
-import 'package:flutter/material.dart';
+// Mobile settings use the same restrained shell in both presentations.
+// Windows retains its embedded archive/classic layout and all actions share
+// the existing handlers.
+import 'dart:async';
+
+import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../services/app_build_info.dart';
+import '../services/desktop_platform.dart' show isWindowsDesktop;
+import '../widgets/app_ui/app_ui_scope.dart';
 import '../widgets/home/home_design.dart';
+import '../widgets/settings/classic_settings_icons.dart';
+import '../widgets/settings/settings_adaptive.dart';
+import '../widgets/settings/settings_archive_page.dart';
+import '../widgets/settings/settings_presentation.dart';
+import '../widgets/settings/settings_widgets.dart';
+import '../widgets/wenku/wenku_ui.dart';
 
-/// About page styled after PiliPlus: centered logo/name header followed by
-/// grouped card rows (version, source code, feedback, ...).
+/// About page in the selected presentation: centered logo/name header, a short
+/// intro paragraph, then the version / updates / licences / source / feedback
+/// rows and the support card.
 class AboutPage extends StatelessWidget {
   const AboutPage({super.key});
 
-  /// Display version, kept in lockstep with pubspec.yaml's
-  /// `version`. Without a package_info dependency the value is
-  /// static, so test/about_version_test.dart parses the pubspec and fails the
-  /// build check when the two drift apart after a version bump.
-  static const versionText = '1.0.127 (132)';
+  static const versionText = AppBuildInfo.version;
+
+  /// Bundled WeChat reward code (赞赏码), shown large in a dialog from the
+  /// support card. Copied from .github/wechat.png, the same image the repo's
+  /// FUNDING.yml points at.
+  static const _wechatRewardAsset = 'assets/images/wechat_reward.png';
 
   /// Pixel width of the bundled logo (assets/images/app_logo.webp). The logo
-  /// is displayed at 96dp, so it only needs re-decoding above 4× DPI; clamping
+  /// is displayed at 80dp, so it only needs re-decoding above 4× DPI; clamping
   /// to the asset's real width keeps a high-DPI device from asking the decoder
-  /// to upscale a surface the asset does not have.
+  /// to upscale a surface the asset does not have. Keep it in sync with
+  /// LOGO_SIZE in scripts/generate_app_icons.py.
   static const _logoPixelWidth = 384;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final outline = theme.colorScheme.outline;
     final palette = HomePalette.of(context);
+    final scheme = theme.colorScheme;
+    final classic = AppUiScope.isClassic(context);
+    final mobile = !isWindowsDesktop;
 
-    return Scaffold(
-      backgroundColor: palette.canvas,
-      appBar: AppBar(title: const Text('关于'), centerTitle: true),
-      body: ListView(
-        padding: const EdgeInsets.symmetric(vertical: 8),
+    final content = ListView(
+      key: const ValueKey('about-scroll'),
+      padding: mobile
+          ? EdgeInsets.fromLTRB(
+              16 + MediaQuery.paddingOf(context).left,
+              12,
+              16 + MediaQuery.paddingOf(context).right,
+              24 + MediaQuery.paddingOf(context).bottom,
+            )
+          : featurePadding(context),
+      children: [
+        const _AboutLogo(),
+        const SizedBox(height: 12),
+        const _AboutHeading(),
+        const SizedBox(height: 16),
+        Text(
+          '什锦铺把小说、短剧、漫剧、漫画和听书聚到一起。'
+          '所有签名与解密都在你的手机本地完成，不依赖第三方服务。',
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: mobile ? palette.muted : scheme.onSurfaceVariant,
+            height: 1.7,
+          ),
+        ),
+        const SizedBox(height: 12),
+        // The archive page labels its info panel; the pre-#291 page put the
+        // grouped card straight under the intro paragraph.
+        if (!mobile && !classic) ...[
+          const SizedBox(height: 12),
+          const SettingsSection(title: '应用信息', code: 'FQAPP / ABOUT'),
+          const SizedBox(height: 14),
+        ],
+        const _AboutInfoCard(),
+        const SizedBox(height: 20),
+        const _SupportCard(),
+        const SizedBox(height: 24),
+        Center(
+          child: Text(
+            '仅限个人学习研究使用\n请遵守相关法律法规',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 12, color: palette.muted, height: 1.5),
+          ),
+        ),
+        const SizedBox(height: 8),
+      ],
+    );
+    if (mobile) {
+      final page = SettingsPresentation(
+        child: SettingsScaffold(
+          title: '关于',
+          showBack: Navigator.of(context).canPop(),
+          body: content,
+        ),
+      );
+      return classic ? page : WenkuScope(entrance: false, child: page);
+    }
+    return SettingsArchivePage(
+      title: '关于',
+      code: 'SYSTEM / ABOUT',
+      child: content,
+    );
+  }
+
+  /// 版本行点按：把版本号写进剪贴板，并用 SnackBar 明示已复制。
+  static void _copyVersion(BuildContext context) {
+    unawaited(Clipboard.setData(ClipboardData(text: AppBuildInfo.label)));
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('已复制版本号')));
+  }
+
+  /// 微信赞赏码弹窗：大图 + 一句扫码提示，点遮罩或「关闭」退出。
+  static Future<void> _showWechatReward(BuildContext context) {
+    final palette = HomePalette.of(context);
+    return showDialog<void>(
+      context: context,
+      builder: (context) => Dialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.asset(
+                  _wechatRewardAsset,
+                  width: 240,
+                  height: 240,
+                  fit: BoxFit.contain,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                '微信扫一扫，赞赏作者',
+                style: TextStyle(fontSize: 14, color: palette.muted),
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('关闭'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 信息卡：版本（点按复制）、检查更新、开源许可、源码与反馈。
+class _AboutInfoCard extends StatelessWidget {
+  const _AboutInfoCard();
+
+  /// Fixed chrome around the version row: card gutters, the 38dp icon tile (or
+  /// the 21dp archive glyph), the gaps and the trailing copy glyph/chevron.
+  static const _classicChrome = 16 + 16 + 38 + 12 + 12 + 6 + 15;
+  static const _archiveChrome = 16 + 16 + 21 + 12 + 8 + 8 + 14 + 6 + 15;
+
+  static double _textWidth(BuildContext context, String text, TextStyle style) {
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      maxLines: 1,
+    )..layout();
+    final width = painter.width;
+    painter.dispose();
+    return width;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final classic = AppUiScope.isClassic(context);
+    final scheme = Theme.of(context).colorScheme;
+    final palette = HomePalette.of(context);
+    final versionStyle = const TextStyle(fontSize: 13);
+    final titleStyle = const TextStyle(
+      fontSize: 15,
+      fontWeight: FontWeight.w600,
+    );
+    final muted = classic ? palette.muted : scheme.onSurfaceVariant;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Keep the version inline while it and the row title fit; otherwise
+        // move it to the subtitle so 320dp / 2× text cannot overflow the row
+        // (the trailing row has natural width and cannot shrink).
+        final mobile = !isWindowsDesktop;
+        final chrome = mobile
+            ? 16 + 16 + (classic ? 40 : 20) + 12 + 12 + 8 + 16
+            : (classic ? _classicChrome : _archiveChrome);
+        final needed =
+            chrome +
+            _textWidth(context, '当前版本', titleStyle) +
+            _textWidth(context, AppBuildInfo.label, versionStyle);
+        final inline = constraints.maxWidth >= needed;
+        final copyIcon = Icon(
+          LucideIcons.copy,
+          size: mobile ? 16 : 15,
+          color: classic ? palette.muted : scheme.onSurfaceVariant,
+        );
+        final rows = <Widget>[
+          _InfoRow(
+            icon: LucideIcons.badge_check,
+            title: '当前版本',
+            subtitle: inline ? null : AppBuildInfo.label,
+            trailing: inline
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        AppBuildInfo.label,
+                        style: TextStyle(fontSize: 13, color: muted),
+                      ),
+                      SizedBox(width: mobile ? 8 : 6),
+                      copyIcon,
+                    ],
+                  )
+                : copyIcon,
+            onTap: () => AboutPage._copyVersion(context),
+          ),
+          _InfoRow(
+            icon: LucideIcons.square_arrow_out_up_right,
+            title: '检查更新',
+            subtitle: '前往 GitHub 发布页查看新版本',
+            onTap: () => _launchExternalUrl(
+              context,
+              'https://github.com/ch6vip/novel-sound/releases',
+            ),
+          ),
+          _InfoRow(
+            icon: LucideIcons.scale,
+            title: '开源许可',
+            subtitle: 'GPL-3.0 与第三方组件许可',
+            onTap: () => showLicensePage(
+              context: context,
+              applicationName: '什锦铺',
+              applicationVersion: AboutPage.versionText,
+              applicationLegalese:
+                  '什锦铺基于 GPL-3.0 协议开源，第三方组件遵循其各自的许可协议。'
+                  'Wenku8 Flutter 界面来源与许可文本见 assets/licenses/wenku8。',
+            ),
+          ),
+          _InfoRow(
+            icon: LucideIcons.code_xml,
+            title: '源代码',
+            subtitle: 'github.com/ch6vip/novel-sound',
+            onTap: () => _launchExternalUrl(
+              context,
+              'https://github.com/ch6vip/novel-sound',
+            ),
+          ),
+          _InfoRow(
+            icon: LucideIcons.message_square,
+            title: '问题反馈',
+            subtitle: '前往 GitHub Issues 提交',
+            onTap: () => _launchExternalUrl(
+              context,
+              'https://github.com/ch6vip/novel-sound/issues',
+            ),
+          ),
+        ];
+        if (classic) return SettingsGroupCard(children: rows);
+        if (mobile) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var index = 0; index < rows.length; index++) ...[
+                if (index > 0)
+                  Divider(height: 0, thickness: 0, color: palette.line),
+                rows[index],
+              ],
+            ],
+          );
+        }
+        return ContentPanel(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: rows,
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Information row: leading icon, title/subtitle and an optional trailing
+/// value. The whole row is the tap target.
+///
+/// Classic renders the pre-#291 `SettingsRow` (soft icon tile, 38dp square);
+/// archive keeps the Wenku8 inline row.
+class _InfoRow extends StatelessWidget {
+  const _InfoRow({
+    required this.icon,
+    required this.title,
+    this.subtitle,
+    this.trailing,
+    this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final Widget? trailing;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final classic = AppUiScope.isClassic(context);
+    if (classic || !isWindowsDesktop) {
+      return SettingsRow(
+        icon: classicSettingsIcon(title, icon),
+        iconTile: classic,
+        title: title,
+        subtitle: subtitle,
+        trailing: trailing,
+        onTap: onTap,
+      );
+    }
+    final scheme = Theme.of(context).colorScheme;
+    final content = Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12),
+      child: Row(
         children: [
-          const SizedBox(height: 16),
-          Center(
-            child: Container(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(24),
-                boxShadow: [
+          ArchiveIcon(icon, size: 21),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                AppText(
+                  title,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                if (subtitle != null) ...[
+                  const SizedBox(height: 5),
+                  AppText(
+                    subtitle!,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (trailing != null) ...[const SizedBox(width: 8), trailing!],
+          if (onTap != null) ...[
+            const SizedBox(width: 8),
+            const ArchiveIcon(CupertinoIcons.chevron_right, size: 14),
+          ],
+        ],
+      ),
+    );
+    if (onTap == null) return content;
+    return Semantics(
+      button: true,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(4),
+        onTap: onTap,
+        child: content,
+      ),
+    );
+  }
+}
+
+/// 头部 logo：全幅图片，圆角与投影跟随图版的 15% 板式圆角。
+class _AboutLogo extends StatelessWidget {
+  const _AboutLogo();
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = HomePalette.of(context);
+    return Center(
+      // The bundled logo is full-bleed; 12 of 80 keeps the plate's 15%
+      // corner radius so the image and the shadow outline agree.
+      child: Container(
+        key: const ValueKey('about-logo-plate'),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          // 墨水屏没有彩色投影可投；留一圈阴影只会糊成一团黑。
+          boxShadow: !isWindowsDesktop || palette.eink
+              ? null
+              : [
                   BoxShadow(
-                    color: HomePalette.accent.withValues(alpha: 0.20),
+                    color: palette.accentText.withValues(alpha: 0.20),
                     blurRadius: 18,
                     offset: const Offset(0, 6),
                   ),
                 ],
-              ),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(24),
-                child: Image.asset(
-                  'assets/images/app_logo.webp',
-                  width: 88,
-                  height: 88,
-                  // Decode at the display size rather than the whole 384²
-                  // surface, which would hold ~590 KB in the image cache for a
-                  // 96dp logo.
-                  cacheWidth: (88 * MediaQuery.devicePixelRatioOf(context))
-                      .round()
-                      .clamp(88, _logoPixelWidth),
-                  fit: BoxFit.contain,
-                  excludeFromSemantics: true,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 14),
-          Column(
-            children: [
-              Text(
-                'fqapp',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.titleLarge?.copyWith(
-                  fontWeight: FontWeight.bold,
-                  letterSpacing: -0.3,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '小说 / 短剧 / 漫剧 / 漫画 / 听书聚合客户端',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: outline, fontSize: 13),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          const _AboutCard(
-            children: [
-              _AboutRow(
-                icon: Icons.commit_outlined,
-                title: '当前版本',
-                trailingText: AboutPage.versionText,
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          const _AboutCard(
-            children: [
-              _AboutRow(
-                icon: Icons.info_outline,
-                title: '项目介绍',
-                subtitle: '进程内 Rust 核心运行，签名与解密在手机本地完成',
-              ),
-              Divider(height: 1, indent: 68),
-              _AboutRow(
-                icon: Icons.code,
-                title: 'Source Code',
-                subtitle: 'github.com/ch6vip/fqapp',
-                url: 'https://github.com/ch6vip/fqapp',
-              ),
-              Divider(height: 1, indent: 68),
-              _AboutRow(
-                icon: Icons.feedback_outlined,
-                title: '问题反馈',
-                subtitle: '前往 GitHub Issues 提交',
-                url: 'https://github.com/ch6vip/fqapp/issues',
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          const _SupportCard(),
-          const SizedBox(height: 28),
-          Center(
-            child: Text(
-              '仅限个人学习研究使用\n请遵守相关法律法规',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 12, color: outline, height: 1.5),
-            ),
-          ),
-          const SizedBox(height: 16),
-        ],
-      ),
-    );
-  }
-}
-
-class _AboutCard extends StatelessWidget {
-  final List<Widget> children;
-  const _AboutCard({required this.children});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Card(
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      elevation: 0,
-      color: theme.colorScheme.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: BorderSide(color: theme.colorScheme.outlineVariant, width: 0.6),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(children: children),
-    );
-  }
-}
-
-class _AboutRow extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String? subtitle;
-  final String? trailingText;
-  final String? url;
-
-  const _AboutRow({
-    required this.icon,
-    required this.title,
-    this.subtitle,
-    this.trailingText,
-    this.url,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final outline = theme.colorScheme.outline;
-    return ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      onTap: url == null ? null : () => _launchExternalUrl(context, url!),
-      leading: Container(
-        width: 38,
-        height: 38,
-        decoration: BoxDecoration(
-          color: theme.colorScheme.primary.withValues(alpha: 0.12),
-          borderRadius: BorderRadius.circular(10),
         ),
-        child: Icon(icon, size: 20, color: theme.colorScheme.primary),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: Image.asset(
+            'assets/images/app_logo.webp',
+            width: 80,
+            height: 80,
+            // Decode at the display size rather than the whole 384²
+            // surface, which would hold ~590 KB in the image cache for a
+            // 80dp logo.
+            cacheWidth: (80 * MediaQuery.devicePixelRatioOf(context))
+                .round()
+                .clamp(80, AboutPage._logoPixelWidth),
+            fit: BoxFit.contain,
+            excludeFromSemantics: true,
+          ),
+        ),
       ),
-      title: Text(
-        title,
-        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
-      ),
-      subtitle: subtitle == null
-          ? null
-          : Text(
-              subtitle!,
-              style: theme.textTheme.labelMedium?.copyWith(color: outline),
-            ),
-      trailing: trailingText != null
-          ? Text(trailingText!, style: TextStyle(fontSize: 13, color: outline))
-          : url != null
-          ? Icon(Icons.arrow_forward, size: 16, color: outline)
-          : null,
+    );
+  }
+}
+
+/// 头部应用名与一行定位副标题。
+class _AboutHeading extends StatelessWidget {
+  const _AboutHeading();
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      children: [
+        AppText(
+          '什锦铺',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 22,
+            height: 1.25,
+            fontWeight: FontWeight.bold,
+            letterSpacing: -0.3,
+            color: scheme.onSurface,
+          ),
+        ),
+        if (isWindowsDesktop) ...[
+          const SizedBox(height: 6),
+          AppText(
+            '小说 / 短剧 / 漫剧 / 漫画 / 听书聚合客户端',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13),
+          ),
+        ],
+      ],
     );
   }
 }
@@ -221,9 +472,8 @@ Future<void> _launchExternalUrl(BuildContext context, String url) async {
   }
 }
 
-/// 支持作者区块：单独一张卡，用爱发电品牌紫着色并配实心按钮，比普通信息行
-/// 更醒目（对齐 Aether 仓库赞助区的呈现方式）。点击只用系统浏览器打开链接，
-/// 不引入账号、支付、捐赠校验或统计上报；墨水屏模式下退化为黑白。
+/// 手机支持区使用中性底和当前主题强调色；Windows 保留原赞助区配色。
+/// 爱发电是主入口（实心按钮），微信赞赏是次级入口（描边按钮，点开弹窗看码）。
 class _SupportCard extends StatelessWidget {
   const _SupportCard();
 
@@ -234,77 +484,64 @@ class _SupportCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final palette = HomePalette.of(context);
-    final brand = palette.eink ? palette.ink : _brandColor;
-    final onBrand = palette.eink ? palette.canvas : Colors.white;
+    final mobile = !isWindowsDesktop;
+    final brand = mobile
+        ? palette.accentText
+        : (palette.eink ? palette.ink : _brandColor);
+    final onBrand = mobile
+        ? (palette.dark || palette.eink
+              ? palette.canvas
+              : Theme.of(context).colorScheme.onPrimary)
+        : (palette.eink ? palette.canvas : Colors.white);
     final tint = brand.withValues(
       alpha: palette.eink ? 0.06 : (palette.dark ? 0.20 : 0.10),
     );
 
-    return Card(
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      elevation: 0,
-      color: tint,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: BorderSide(color: brand.withValues(alpha: 0.35), width: 0.8),
-      ),
+    return Material(
+      color: mobile ? palette.surface : tint,
       clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(SettingsGroupCard.radius),
+        side: mobile
+            ? BorderSide.none
+            : BorderSide(color: brand.withValues(alpha: 0.35), width: 0.6),
+      ),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                Container(
-                  width: 38,
-                  height: 38,
-                  decoration: BoxDecoration(
-                    color: brand,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Icon(
-                    Icons.volunteer_activism,
-                    size: 20,
-                    color: onBrand,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        '支持作者',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 15,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '如果这个项目对你有帮助，欢迎在爱发电支持我',
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          color: theme.colorScheme.outline,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+            _SupportHeader(brand: brand, onBrand: onBrand),
             const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
                 onPressed: () => _launchExternalUrl(context, _sponsorUrl),
-                icon: const Icon(Icons.favorite, size: 18),
+                icon: Icon(LucideIcons.heart, size: mobile ? 20 : 18),
                 label: const Text('前往爱发电'),
                 style: FilledButton.styleFrom(
                   backgroundColor: brand,
                   foregroundColor: onBrand,
+                  minimumSize: mobile ? const Size(0, 48) : null,
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: () => AboutPage._showWechatReward(context),
+                icon: Icon(LucideIcons.qr_code, size: mobile ? 20 : 18),
+                label: const Text('微信赞赏'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: brand,
+                  minimumSize: mobile ? const Size(0, 48) : null,
+                  side: BorderSide(color: brand.withValues(alpha: 0.55)),
                   padding: const EdgeInsets.symmetric(vertical: 12),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(12),
@@ -315,6 +552,64 @@ class _SupportCard extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// 支持卡头部：品牌色图标块 + 标题与一句说明。
+class _SupportHeader extends StatelessWidget {
+  final Color brand;
+  final Color onBrand;
+
+  const _SupportHeader({required this.brand, required this.onBrand});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final palette = HomePalette.of(context);
+    final mobile = !isWindowsDesktop;
+    return Row(
+      children: [
+        Container(
+          width: mobile ? 40 : 38,
+          height: mobile ? 40 : 38,
+          decoration: BoxDecoration(
+            color: mobile ? palette.soft : brand,
+            borderRadius: BorderRadius.circular(mobile ? 8 : 10),
+          ),
+          child: Icon(
+            LucideIcons.hand_heart,
+            size: 20,
+            color: mobile ? brand : onBrand,
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '支持作者',
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 15,
+                  color: mobile ? palette.ink : scheme.onSurface,
+                ),
+              ),
+              if (!mobile) ...[
+                const SizedBox(height: 2),
+                Text(
+                  '如果这个项目对你有帮助，欢迎在爱发电支持我',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

@@ -1,10 +1,13 @@
 import 'platform_channel.dart';
-import 'ios_managed_paths.dart';
+
 import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import 'reader_background_store.dart';
+import 'reader_style_store.dart';
 
 class ReaderDeviceStatus {
   final DateTime time;
@@ -43,6 +46,13 @@ class ReaderFont {
   final String name;
 
   const ReaderFont({required this.path, required this.name});
+}
+
+class ReaderBackgroundImage {
+  final String path;
+  final String name;
+
+  const ReaderBackgroundImage({required this.path, required this.name});
 }
 
 // Note: 阅读亮度按会话恢复，系统广播更新时间、电量；见
@@ -102,12 +112,8 @@ class ReaderDevice {
   /// flag scoped to the activity, so it clears itself when the reader closes
   /// even if the Dart side never calls this again.
   Future<void> keepScreenOn(bool on) async {
-    if (_closed) return;
     try {
-      await _channel.invokeMethod<void>('keepScreenOn', {
-        'session': _session,
-        'on': on,
-      });
+      await _channel.invokeMethod<void>('keepScreenOn', {'on': on});
     } on MissingPluginException {
       // No Android bridge (desktop): nothing to hold awake.
     } on PlatformException {
@@ -115,16 +121,42 @@ class ReaderDevice {
     }
   }
 
+  Future<void> configureReader({
+    required int orientation,
+    required bool bodyToCutout,
+    required bool avoidCutout,
+  }) async {
+    if (_closed) return;
+    try {
+      await _channel.invokeMethod<void>('configureReader', {
+        'orientation': orientation,
+        'bodyToCutout': bodyToCutout,
+        'avoidCutout': avoidCutout,
+        'session': _session,
+      });
+    } on MissingPluginException {
+      /* Desktop uses the existing window geometry. */
+    } on PlatformException {
+      /* Retry when the activity is resumed. */
+    }
+  }
+
   Future<void> suspend() => _finish('suspend');
 
   // Android 16 enforces edge-to-edge; hide bars through WindowInsetsController
   // without switching the window back to a legacy full-screen layout.
-  Future<void> setImmersive(bool enabled) async {
+  Future<void> setImmersive(
+    bool enabled, {
+    bool showStatusBar = false,
+    bool showNavigationBar = false,
+  }) async {
     if (_closed) return;
     try {
       await _channel.invokeMethod<void>('setImmersive', {
         'session': _session,
         'enabled': enabled,
+        'showStatusBar': showStatusBar,
+        'showNavigationBar': showNavigationBar,
       });
     } on MissingPluginException {
       // Other hosts keep the SafeArea fallback.
@@ -155,6 +187,38 @@ class ReaderDevice {
     final name = value['name'];
     if (path is! String || path.isEmpty || name is! String) return null;
     return ReaderFont(path: path, name: name);
+  }
+
+  Future<ReaderBackgroundImage?> pickBackgroundImage() async {
+    final value = await _channel.invokeMapMethod<String, dynamic>('pickImage');
+    if (value == null || _closed) return null;
+    final name = value['name'];
+    if (name is! String) return null;
+    final path = value['path'];
+    if (path is String && path.isNotEmpty) {
+      final privatePath = await ReaderBackgroundStore.instance.importFile(
+        path,
+        name,
+      );
+      return ReaderBackgroundImage(path: privatePath, name: name);
+    }
+    final rawBytes = value['bytes'];
+    final bytes = rawBytes is Uint8List
+        ? rawBytes
+        : rawBytes is List<int>
+        ? Uint8List.fromList(rawBytes)
+        : null;
+    if (bytes == null || bytes.isEmpty) return null;
+    final privatePath = await ReaderBackgroundStore.instance.importBytes(
+      bytes,
+      name,
+    );
+    return ReaderBackgroundImage(path: privatePath, name: name);
+  }
+
+  Future<void> deleteBackgroundImage(String path) async {
+    if (await ReaderStyleStore.instance.referencesBackgroundImage(path)) return;
+    await ReaderBackgroundStore.instance.delete(path);
   }
 }
 
@@ -188,20 +252,8 @@ class ReaderFonts {
   @visibleForTesting
   static Future<void> Function(String path)? debugLoader;
 
-  static Future<String?> load(
-    String path, {
-    IosManagedPaths? managedPaths,
-  }) async {
+  static Future<String?> load(String path) async {
     if (path.isEmpty) return null;
-    final paths = managedPaths ?? IosManagedPaths.instance;
-    await paths.initialize();
-    final resolved = paths.resolve(
-      path,
-      IosManagedFile.font,
-      requireFile: true,
-    );
-    if (resolved == null) throw const FormatException('字体文件无法读取');
-    path = resolved;
     final pending = _families[path];
     if (pending != null) {
       _touch(path);

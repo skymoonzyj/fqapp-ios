@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -130,6 +130,20 @@ void main() {
   }
 
   testWidgets(
+    'portrait danmaku flies below the top bar instead of over the back key',
+    (tester) async {
+      // 竖屏顶栏（返回键/集数）压在画面上：第一轨道必须从它下沿开始，
+      // 否则弹幕丝正好盖住返回键。
+      await portrait(tester);
+      await tester.pumpWidget(app(danmaku: const [entry], onToggle: () {}));
+      await tester.pump();
+      expect(find.byTooltip('返回'), findsOneWidget);
+      final bar = tester.getRect(find.byKey(const ValueKey('player-top-bar')));
+      expect(tester.getRect(moving).top, greaterThanOrEqualTo(bar.bottom));
+    },
+  );
+
+  testWidgets(
     'playback state, buffering, hidden background and readiness stop scrolling; inactive keeps scrolling',
     (tester) async {
       await portrait(tester);
@@ -231,7 +245,7 @@ void main() {
           nativePlayer: player,
           danmaku: const [
             entry,
-            PlayletComment(id: 'seek', text: '拖动目标', offsetMs: 50000),
+            PlayletComment(id: 'seek', text: '拖动目标', offsetMs: 40000),
           ],
         ),
       );
@@ -246,20 +260,27 @@ void main() {
             .playing,
         isFalse,
       );
-      final sought = find.byKey(const ValueKey('danmaku-seek'));
-      expect(player.currentPosition, const Duration(seconds: 54));
-      expect(sought, findsOneWidget);
-      final duringSeek = tester.getTopLeft(sought);
+      // The surface drag only previews; the native position stays at its
+      // 20s base until the release commits the relative 44s target.
+      expect(player.currentPosition, const Duration(seconds: 20));
+      expect(player.calls.where((call) => call.startsWith('seek:')), isEmpty);
+      final duringSeek = tester.getTopLeft(moving);
       await tester.pump(const Duration(milliseconds: 160));
-      expect(tester.getTopLeft(sought), duringSeek);
+      expect(tester.getTopLeft(moving), duringSeek);
       await gesture.up();
       await tester.pump();
+      expect(player.currentPosition, const Duration(seconds: 44));
+      expect(player.calls.where((call) => call.startsWith('seek:')), [
+        'seek:44',
+      ]);
       expect(
         tester
             .widget<PlayletDanmakuLayer>(find.byType(PlayletDanmakuLayer))
             .playing,
         isTrue,
       );
+      final sought = find.byKey(const ValueKey('danmaku-seek'));
+      expect(sought, findsOneWidget);
       final afterSeek = tester.getTopLeft(sought);
       await tester.pump(const Duration(milliseconds: 16));
       expect(tester.getTopLeft(sought).dx, lessThan(afterSeek.dx));

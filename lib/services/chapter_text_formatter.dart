@@ -4,6 +4,11 @@ import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' show parseFragment;
 
 import '../models/backend_resource_url.dart';
+import 'chapter_content_blocks.dart';
+
+// The models moved out to keep the parse pipeline readable; re-export them so
+// every existing `import chapter_text_formatter.dart` keeps resolving them.
+export 'chapter_content_blocks.dart';
 
 const _paragraphTags = {
   'address',
@@ -71,7 +76,10 @@ final _contentMarkers = <RegExp>[
 /// The `PGC_` signature is required — the same one the 段评 previews match on —
 /// so a stray `{!--` inside a novel's prose is left alone rather than eating the
 /// rest of its line.
-final _truncatedMarker = RegExp(r'\{!--\s*PGC_[A-Z_]+:[^\n]*$', multiLine: true);
+final _truncatedMarker = RegExp(
+  r'\{!--\s*PGC_[A-Z_]+:[^\n]*$',
+  multiLine: true,
+);
 
 String _stripContentMarkers(String text) {
   // Closed markers first: a stray unterminated `{!--` must not be allowed to
@@ -93,65 +101,74 @@ bool _holdsContentMarker(String text) {
   return _truncatedMarker.hasMatch(text);
 }
 
-sealed class ChapterBlock {
-  const ChapterBlock();
+/// Decodes cached `<blk>` spans. Unknown shapes are dropped rather than
+/// rejected: a cache written before this field existed simply has none, and the
+/// reader then falls back to paragraph-level offsets.
+List<ChapterBlkSpan> _blkSpansFromCache(Object? raw) {
+  if (raw is! List) return const [];
+  final spans = <ChapterBlkSpan>[];
+  for (final entry in raw) {
+    if (entry is! Map) continue;
+    final index = entry['e'];
+    final start = entry['s'];
+    final length = entry['l'];
+    if (index is! int || start is! int || length is! int) continue;
+    if (start < 0 || length <= 0) continue;
+    spans.add(
+      ChapterBlkSpan(
+        elementIndex: index,
+        start: start,
+        length: length,
+        startOffsetInPara: entry['p'] is int ? entry['p'] as int : null,
+      ),
+    );
+  }
+  return spans;
 }
 
-class ChapterParagraph extends ChapterBlock {
-  final String text;
-
-  /// Upstream paragraph id from the `<p idx="N">` attribute.
-  ///
-  /// Chapter ideas (段评) are keyed by this id, so it is the only way to line a
-  /// paragraph up with its comment count. Null for plain-text sources and for
-  /// markup that carries no attribute.
-  final int? paraIndex;
-
-  /// Start of this paragraph's audio, in milliseconds from the beginning of the
-  /// chapter, taken from the first `<span start_time="N">` inside it.
-  ///
-  /// Audio chapters ship the spoken timeline inline in the same markup that
-  /// carries the text, so 从本段听 needs no extra request. Null for the many
-  /// books without audio.
-  ///
-  /// Note: 段落时间轴就在正文标记里，官方与本地核心都没有独立接口 — 见
-  /// .agents/notes/implemented/feature/2026-09-19-listen-from-paragraph.md
-  final int? startMs;
-
-  /// True for the `<img alt="...">` caption emitted when an image URL is
-  /// unusable. It is real rendered text, but it must never be mistaken for the
-  /// leading chapter title when the title is stripped.
-  final bool isImageCaption;
-
-  const ChapterParagraph(
-    this.text, {
-    this.paraIndex,
-    this.startMs,
-    this.isImageCaption = false,
-  });
-}
-
-class ChapterImage extends ChapterBlock {
-  final String url;
-  final String alt;
-  final double? width;
-  final double? height;
-
-  const ChapterImage({
-    required this.url,
-    this.alt = '',
-    this.width,
-    this.height,
-  });
-
-  double? get aspectRatio =>
-      width != null && height != null ? width! / height! : null;
+/// Maps the `<blk>` elements collected from raw markup onto the paragraph that
+/// `flush()` actually emits.
+///
+/// The raw buffer is rewritten before it becomes a block — content markers are
+/// stripped and whitespace trimmed — so the offsets recorded while parsing do
+/// not survive. The element *text* does, so each span is located in the final
+/// paragraph by walking forward from the previous one. Spans that cannot be
+/// placed are dropped: the caller then falls back to paragraph-level offsets,
+/// which is correct but coarser, whereas a misplaced span would highlight the
+/// wrong characters.
+List<ChapterBlkSpan> _remapBlkSpans(
+  List<({int eIdx, int? startPos, String text})> raw,
+  String paragraph,
+) {
+  if (raw.isEmpty || paragraph.isEmpty) return const [];
+  final spans = <ChapterBlkSpan>[];
+  var cursor = 0;
+  for (final element in raw) {
+    // Normalisation trims paragraph edges, so search for the element's trimmed
+    // form — that is the part that survived.
+    final needle = element.text.trim();
+    if (needle.isEmpty) continue;
+    final at = paragraph.indexOf(needle, cursor);
+    if (at < 0) continue;
+    spans.add(
+      ChapterBlkSpan(
+        elementIndex: element.eIdx,
+        start: at,
+        length: needle.length,
+        startOffsetInPara: element.startPos,
+      ),
+    );
+    cursor = at + needle.length;
+  }
+  return spans;
 }
 
 // Note: 图文缓存、旧文字锚点迁移与原始 HTML 来源见
 // .agents/notes/implemented/bug-fix/2026-09-10-reader-illustrations.md
 class ChapterContent {
-  static const _cachePrefix = '\u001efqapp:chapter:2\n';
+  static const cacheVersion = 3;
+  static const _cachePrefix = '\u001efqapp:chapter:3\n';
+  static const _oldCachePrefix = '\u001efqapp:chapter:2\n';
   static const _paragraphParserRevision = 2;
 
   final List<ChapterBlock> blocks;
@@ -168,6 +185,7 @@ class ChapterContent {
   /// carry none — most books have no audio at all — so this only distinguishes
   /// "nothing there" from "never looked".
   final bool timelineChecked;
+  final bool blockTypesChecked;
 
   ChapterContent({
     required List<ChapterBlock> blocks,
@@ -175,6 +193,7 @@ class ChapterContent {
     this.illustrationsChecked = true,
     this.paragraphIdsChecked = true,
     this.timelineChecked = true,
+    this.blockTypesChecked = true,
   }) : blocks = List.unmodifiable(blocks),
        legacyText =
            legacyText ??
@@ -193,6 +212,7 @@ class ChapterContent {
     // Plain text carries no markup, so nothing here has been examined for a
     // timeline yet; a later illustrated fetch may still supply one.
     timelineChecked: false,
+    blockTypesChecked: illustrationsChecked,
   );
 
   bool get isEmpty => blocks.isEmpty;
@@ -226,20 +246,19 @@ class ChapterContent {
   }
 
   /// Whether this cached chapter must be fetched once more before the page
-  /// shows everything it knows how to show: missing illustrations, or body text
-  /// that still holds an inline content marker.
-  ///
-  /// The marker check is deliberately narrow. Making every pre-timeline cache
-  /// refresh would break the promise that reading a cached chapter never
-  /// reaches for the network.
-  bool needsRefresh({DateTime? now}) =>
+  /// shows everything it knows how to show: pre-v3 flattened blocks, missing
+  /// illustrations, or body text that still holds an inline content marker.
+  /// Cached content remains readable while a source refresh is attempted.
+  /// Set [refreshImageUrls] to false when all illustrations are stored offline.
+  bool needsRefresh({DateTime? now, bool refreshImageUrls = true}) =>
+      !blockTypesChecked ||
       illustrationsChecked &&
           blocks.any(
             (block) =>
                 block is ChapterParagraph && _holdsContentMarker(block.text),
           ) ||
-      needsImageRefresh(now: now);
-
+      !illustrationsChecked ||
+      (refreshImageUrls && needsImageRefresh(now: now));
 
   ChapterContent withoutLeadingTitle(String title) {
     final wanted = title.replaceAll(_titleSpaces, '');
@@ -273,13 +292,15 @@ class ChapterContent {
       illustrationsChecked: illustrationsChecked,
       paragraphIdsChecked: paragraphIdsChecked,
       timelineChecked: timelineChecked,
+      blockTypesChecked: blockTypesChecked,
     );
   }
 
   String toCacheText() =>
       _cachePrefix +
       jsonEncode({
-        'version': 2,
+        'version': cacheVersion,
+        'blockTypesChecked': blockTypesChecked,
         'illustrationsChecked': illustrationsChecked,
         'paragraphIdsChecked': paragraphIdsChecked,
         'timelineChecked': timelineChecked,
@@ -294,6 +315,17 @@ class ChapterContent {
                 if (block.paraIndex != null) 'idx': block.paraIndex,
                 if (block.startMs != null) 'start': block.startMs,
                 if (block.isImageCaption) 'caption': true,
+                if (block.blkSpans.isNotEmpty)
+                  'blk': [
+                    for (final span in block.blkSpans)
+                      {
+                        'e': span.elementIndex,
+                        's': span.start,
+                        'l': span.length,
+                        if (span.startOffsetInPara != null)
+                          'p': span.startOffsetInPara,
+                      },
+                  ],
               },
               ChapterImage() => {
                 'type': 'image',
@@ -302,17 +334,24 @@ class ChapterContent {
                 'width': ?block.width,
                 'height': ?block.height,
               },
+              ChapterCodeBlock() => {'type': 'code', 'text': block.text},
+              ChapterTableBlock() => {
+                'type': 'table',
+                'rows': block.rows,
+                'headers': block.headerRows.toList()..sort(),
+              },
             },
         ],
       });
 
-  static bool isStructuredCache(String text) => text.startsWith(_cachePrefix);
+  static bool isStructuredCache(String text) =>
+      text.startsWith(_cachePrefix) || text.startsWith(_oldCachePrefix);
 
   factory ChapterContent.fromCacheText(String text) {
     if (!isStructuredCache(text)) return ChapterContent.fromPlainText(text);
     final data = jsonDecode(text.substring(_cachePrefix.length));
     if (data is! Map ||
-        data['version'] != 2 ||
+        (data['version'] != 2 && data['version'] != cacheVersion) ||
         data['blocks'] is! List ||
         data['legacyText'] is! String ||
         data['illustrationsChecked'] is! bool) {
@@ -327,6 +366,7 @@ class ChapterContent {
         final paraIndex = raw['idx'] is int ? raw['idx'] as int : null;
         final startMs = raw['start'] is int ? raw['start'] as int : null;
         final isCaption = raw['caption'] == true;
+        final blkSpans = _blkSpansFromCache(raw['blk']);
         final paragraphs = splitChapterParagraphs(raw['text'] as String);
         for (var i = 0; i < paragraphs.length; i++) {
           blocks.add(
@@ -338,6 +378,7 @@ class ChapterContent {
               // on the chapter opening for every piece after the first.
               startMs: startMs,
               isImageCaption: isCaption,
+              blkSpans: i == 0 ? blkSpans : const [],
             ),
           );
         }
@@ -351,6 +392,28 @@ class ChapterContent {
             width: _imageDimension(raw['width']),
             height: _imageDimension(raw['height']),
           ),
+        );
+      } else if (raw['type'] == 'code' && raw['text'] is String) {
+        blocks.add(ChapterCodeBlock(raw['text'] as String));
+      } else if (raw['type'] == 'table') {
+        final rows = raw['rows'];
+        final headers = raw['headers'];
+        if (rows is! List ||
+            rows.isEmpty ||
+            rows.any(
+              (r) => r is! List || r.isEmpty || r.any((c) => c is! String),
+            ) ||
+            rows.any(
+              (r) => (r as List).length != (rows.first as List).length,
+            ) ||
+            headers is! List ||
+            headers.any((h) => h is! int || h < 0 || h >= rows.length)) {
+          throw const FormatException('章节表格缓存无效');
+        }
+        blocks.add(
+          ChapterTableBlock([
+            for (final row in rows) (row as List).cast<String>(),
+          ], headerRows: headers.cast<int>().toSet()),
         );
       } else {
         throw const FormatException('章节缓存内容无效');
@@ -370,13 +433,20 @@ class ChapterContent {
       timelineChecked:
           data['paragraphParserRevision'] == _paragraphParserRevision &&
           data['timelineChecked'] == true,
+      blockTypesChecked:
+          data['version'] == cacheVersion && data['blockTypesChecked'] != false,
     );
   }
 }
 
 /// Parse upstream markup once. Cached text is decoded with fromCacheText so
 /// literal tags and entities inside a novel are never interpreted a second time.
-ChapterContent parseChapterContent(String source, {String? baseUrl}) {
+ChapterContent parseChapterContent(
+  String source, {
+  String? baseUrl,
+  dom.Element? parsedBody,
+  String? Function(String raw)? imageUrlResolver,
+}) {
   final blocks = <ChapterBlock>[];
   var pending = StringBuffer();
   // Upstream paragraph id currently in scope, from `<p idx="N">`.
@@ -384,6 +454,28 @@ ChapterContent parseChapterContent(String source, {String? baseUrl}) {
   // Start of the spoken audio for the paragraph in scope, from its first
   // `<span start_time="N">`.
   int? activeStartMs;
+  // Rendered length of [pending] so far, used to delimit `<blk>` elements.
+  int pendingLength = 0;
+  final List<({int eIdx, int? startPos, int start})> blkStack = [];
+  final List<({int eIdx, int? startPos, String text})> activeBlkSpans = [];
+
+  void writePending(String value) {
+    pending.write(value);
+    pendingLength += value.length;
+  }
+
+  /// Closes the innermost `<blk>`, recording the text it contributed.
+  ///
+  /// Raw offsets do not survive the rewrite that turns [pending] into a
+  /// paragraph, so the element text is kept instead and located afterwards.
+  void closeBlk() {
+    if (blkStack.isEmpty) return;
+    final open = blkStack.removeLast();
+    if (pendingLength <= open.start) return;
+    final text = pending.toString().substring(open.start);
+    activeBlkSpans.add((eIdx: open.eIdx, startPos: open.startPos, text: text));
+  }
+
   void flush() {
     final paragraphs = splitChapterParagraphs(
       _stripContentMarkers(pending.toString()),
@@ -392,15 +484,25 @@ ChapterContent parseChapterContent(String source, {String? baseUrl}) {
       // A single upstream paragraph can split into several display paragraphs;
       // the id belongs to the first of them, but the spoken start is inherited
       // by every piece (the audio for the whole paragraph begins there).
+      // `<blk>` spans were measured against the raw buffer; they only line up
+      // with the emitted text when the paragraph was not split. A split
+      // paragraph drops them rather than risk a misplaced highlight.
+      final spans = paragraphs.length == 1
+          ? _remapBlkSpans(activeBlkSpans, paragraphs[i])
+          : const <ChapterBlkSpan>[];
       blocks.add(
         ChapterParagraph(
           paragraphs[i],
           paraIndex: i == 0 ? activeIndex : null,
           startMs: activeStartMs,
+          blkSpans: spans,
         ),
       );
     }
     pending = StringBuffer();
+    pendingLength = 0;
+    blkStack.clear();
+    activeBlkSpans.clear();
     // A leading break/image can flush no text. Its paragraph id still belongs
     // to the first body paragraph that is eventually emitted.
     if (paragraphs.isNotEmpty) {
@@ -411,15 +513,60 @@ ChapterContent parseChapterContent(String source, {String? baseUrl}) {
 
   void append(dom.Node node) {
     if (node is dom.Text) {
-      pending.write(node.data);
+      writePending(node.data);
     } else if (node is dom.Element) {
       final tag = node.localName;
       if (_hiddenTags.contains(tag)) return;
-      if (tag == 'img') {
+      if (tag == 'pre') {
+        flush();
+        final start = node.sourceSpan?.end.offset;
+        final end = node.endSourceSpan?.start.offset;
+        // HTML's pre insertion rule discards its first newline. Parse the
+        // original inner markup outside pre so source whitespace survives.
+        final children = start != null && end != null
+            ? parseFragment(source.substring(start, end)).nodes
+            : node.nodes;
+        blocks.add(ChapterCodeBlock(children.map(_preformattedText).join()));
+        activeIndex = null;
+        activeStartMs = null;
+        return;
+      }
+      if (tag == 'table') {
+        flush();
+        for (final caption in node.children.where(
+          (child) => child.localName == 'caption',
+        )) {
+          final text = normalizeChapterText(caption.innerHtml);
+          if (text.isNotEmpty) blocks.add(ChapterParagraph(text));
+        }
+        final table = _parseTable(node);
+        if (table != null) blocks.add(table);
+        activeIndex = null;
+        activeStartMs = null;
+        return;
+      }
+      if (tag == 'img' || tag == 'image' && imageUrlResolver != null) {
         flush();
         String? url;
-        for (final key in ['data-src', 'data-original', 'src']) {
-          url = _chapterImageUrl(node.attributes[key], baseUrl: baseUrl);
+        for (final key in [
+          'data-src',
+          'data-original',
+          'src',
+          if (imageUrlResolver != null) ...['href', 'xlink:href'],
+        ]) {
+          final attribute =
+              node.attributes[key] ??
+              (imageUrlResolver == null
+                  ? null
+                  : node.attributes.entries
+                        .where((entry) => entry.key.toString() == key)
+                        .firstOrNull
+                        ?.value);
+          url = _chapterImageUrl(
+            attribute,
+            baseUrl: baseUrl,
+            imageUrlResolver: imageUrlResolver,
+          );
           if (url != null) break;
         }
         final alt = node.attributes['alt']?.trim() ?? '';
@@ -458,37 +605,147 @@ ChapterContent parseChapterContent(String source, {String? baseUrl}) {
         final raw = node.attributes['start_time']?.trim();
         activeStartMs = raw == null || raw.isEmpty ? null : int.tryParse(raw);
       }
+      // `<blk e_idx="N">` marks one spoken element; positionV2 addresses text
+      // by (element index, offset inside it).
+      final isBlk = tag == 'blk';
+      if (isBlk) {
+        final rawIdx = node.attributes['e_idx']?.trim();
+        final rawStart = node.attributes['e_start_position']?.trim();
+        blkStack.add((
+          eIdx: rawIdx == null ? -1 : (int.tryParse(rawIdx) ?? -1),
+          startPos: rawStart == null ? null : int.tryParse(rawStart),
+          start: pendingLength,
+        ));
+      }
       for (final child in node.nodes) {
         append(child);
       }
+      if (isBlk) closeBlk();
       if (paragraph) {
         flush();
         activeIndex = null;
         activeStartMs = null;
       }
-      if (tag == 'td' || tag == 'th') pending.write(' ');
+      if (tag == 'td' || tag == 'th') writePending(' ');
     }
   }
 
-  for (final node in parseFragment(source).nodes) {
+  for (final node
+      in parsedBody?.nodes ??
+          parseFragment(source, generateSpans: true).nodes) {
     append(node);
   }
   flush();
   return ChapterContent(
     blocks: blocks,
     legacyText: normalizeChapterText(
-      source,
+      parsedBody?.innerHtml ?? source,
       baseUrl: baseUrl,
       includeImageAlt: true,
+      imageUrlResolver: imageUrlResolver,
     ),
   );
 }
 
-String? _chapterImageUrl(String? value, {String? baseUrl}) {
+String _preformattedText(dom.Node node) {
+  if (node is dom.Text) return node.data;
+  if (node is! dom.Element || _hiddenTags.contains(node.localName)) return '';
+  if (node.localName == 'br') return '\n';
+  return node.nodes.map(_preformattedText).join();
+}
+
+ChapterTableBlock? _parseTable(dom.Element table) {
+  final sourceRows = <List<dom.Element>>[];
+  final headers = <int>{};
+  void visit(dom.Element element) {
+    if (element != table && element.localName == 'table') return;
+    if (element.localName == 'tr') {
+      final cells = element.children
+          .where((c) => c.localName == 'td' || c.localName == 'th')
+          .toList();
+      if (cells.any((c) => c.localName == 'th')) headers.add(sourceRows.length);
+      sourceRows.add(cells);
+      return;
+    }
+    for (final child in element.children) {
+      visit(child);
+    }
+  }
+
+  visit(table);
+  if (sourceRows.isEmpty || sourceRows.every((row) => row.isEmpty)) return null;
+  final rows = List.generate(sourceRows.length, (_) => <String?>[]);
+  for (var row = 0; row < sourceRows.length; row++) {
+    var column = 0;
+    for (final cell in sourceRows[row]) {
+      final columnSpan = (int.tryParse(cell.attributes['colspan'] ?? '') ?? 1)
+          .clamp(1, 1000);
+      final rawRowSpan = int.tryParse(cell.attributes['rowspan'] ?? '') ?? 1;
+      final rowSpan = (rawRowSpan == 0 ? rows.length - row : rawRowSpan).clamp(
+        1,
+        rows.length - row,
+      );
+      // Occupied slots include spans from earlier rows. Keep the text only in
+      // its origin cell; placeholders preserve column positions in the grid.
+      while (rows[row].skip(column).take(columnSpan).any((c) => c != null)) {
+        column++;
+      }
+      for (var r = row; r < row + rowSpan; r++) {
+        while (rows[r].length < column + columnSpan) {
+          rows[r].add(null);
+        }
+        for (var c = column; c < column + columnSpan; c++) {
+          rows[r][c] = r == row && c == column
+              ? normalizeChapterText(cell.innerHtml)
+              : '';
+        }
+      }
+      column += columnSpan;
+    }
+  }
+  final columns = rows.fold<int>(0, (n, r) => r.length > n ? r.length : n);
+  return ChapterTableBlock([
+    for (final row in rows)
+      [
+        for (var column = 0; column < columns; column++)
+          column < row.length ? row[column] ?? '' : '',
+      ],
+  ], headerRows: headers);
+}
+
+String? _chapterImageUrl(
+  String? value, {
+  String? baseUrl,
+  String? Function(String raw)? imageUrlResolver,
+}) {
   final raw = value?.trim();
   if (raw == null || raw.isEmpty) return null;
   try {
+    final custom = imageUrlResolver?.call(raw);
+    if (custom != null) return _chapterImageUrl(custom);
     final uri = Uri.parse(raw);
+    if (uri.scheme == 'epub-resource') {
+      final path = uri.path;
+      if (uri.hasAuthority ||
+          uri.hasQuery ||
+          uri.hasFragment ||
+          !path.startsWith('/') ||
+          path.contains('\\') ||
+          path.contains('\u0000') ||
+          path
+              .substring(1)
+              .split('/')
+              .any(
+                (part) =>
+                    part.isEmpty ||
+                    part == '.' ||
+                    part == '..' ||
+                    part.contains(':'),
+              )) {
+        return null;
+      }
+      return Uri(scheme: 'epub-resource', path: path).toString();
+    }
     final resolved = uri.hasScheme
         ? uri
         : baseUrl != null
@@ -556,6 +813,7 @@ String normalizeChapterText(
   String source, {
   String? baseUrl,
   bool includeImageAlt = false,
+  String? Function(String raw)? imageUrlResolver,
 }) {
   final output = StringBuffer();
 
@@ -569,7 +827,11 @@ String normalizeChapterText(
         if (includeImageAlt) {
           String? url;
           for (final key in ['data-src', 'data-original', 'src']) {
-            url = _chapterImageUrl(node.attributes[key], baseUrl: baseUrl);
+            url = _chapterImageUrl(
+              node.attributes[key],
+              baseUrl: baseUrl,
+              imageUrlResolver: imageUrlResolver,
+            );
             if (url != null) break;
           }
           final alt = node.attributes['alt']?.trim() ?? '';

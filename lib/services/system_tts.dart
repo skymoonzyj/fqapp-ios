@@ -1,4 +1,8 @@
 import 'platform_channel.dart';
+import 'platform_capabilities.dart';
+import 'desktop_platform.dart';
+import 'linux_platform.dart';
+
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -6,13 +10,22 @@ import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/media_item.dart';
+import '../models/text_replacement_rule.dart';
+import 'text_replacement_engine.dart';
+import 'text_replacement_store.dart';
 import 'api_client.dart';
 import 'audio_preferences.dart';
 import 'backend_transport.dart';
 import 'chapter_cache_store.dart';
 import 'chapter_text_formatter.dart';
 import 'listening_session.dart';
+import 'narration_sentence.dart';
 import 'native_player.dart';
+import 'ios_audio_session.dart';
+import 'reader_style_store.dart';
+import 'reader_chapter_order.dart';
+import 'reader_history.dart';
+import 'library_store.dart';
 
 class SystemTtsEngine {
   const SystemTtsEngine(this.package, this.label);
@@ -25,9 +38,14 @@ class SystemTts {
   static const _events = AppEventChannel('fqapp/system_tts_events');
   static final events = _events.receiveBroadcastStream();
 
-  static Future<T?> _call<T>(String method, [Object? arguments]) => _channel
-      .invokeMethod<T>(method, arguments)
-      .timeout(const Duration(seconds: 20));
+  static Future<T?> _call<T>(String method, [Object? arguments]) async {
+    requireSystemTtsSupport();
+    final pending = _channel.invokeMethod<T>(method, arguments);
+    // Linux worker owns the operation until acknowledgement, including close.
+    return isLinuxDesktop
+        ? pending
+        : pending.timeout(const Duration(seconds: 20));
+  }
 
   static Future<({List<SystemTtsEngine> engines, String? defaultEngine})>
   engines() async {
@@ -46,11 +64,27 @@ class SystemTts {
       await _call<int>('initialize', {
         'engine': prefs.engine,
         'rate': prefs.rate,
+        if (isLinuxDesktop && prefs.volume != null) 'volume': prefs.safeVolume,
       }) ??
       4000;
-  static Future<void> speak(String text, String id) =>
-      _call<void>('speak', {'text': text, 'id': id});
+
+  /// Speaks [text] as utterance [id]. [queue] appends it behind the utterance
+  /// already playing instead of cutting it off, which is what lets one sentence
+  /// follow the previous one without a gap.
+  static Future<void> speak(String text, String id, {bool queue = false}) =>
+      _call<void>('speak', {'text': text, 'id': id, 'queue': queue});
+  static Future<void> setVolume(double value) =>
+      _call<void>('setVolume', {'volume': value});
   static Future<void> stop() => _call<void>('stop');
+
+  /// Uses the same live rate control as the system media session.
+  static Future<void> setRate(double rate) =>
+      _call<void>('setRate', {'rate': rate});
+
+  /// Stops the engine but **keeps** the audio focus: a pause must not abandon
+  /// the focus, or the system never sends the GAIN that follows a call, and
+  /// `focus_resume` can never bring the narration back.
+  static Future<void> pause() => _call<void>('pause');
   static Future<void> shutdown() => _call<void>('shutdown');
   static Future<void> openSettings() => _call<void>('settings');
 
@@ -64,16 +98,25 @@ class SystemTts {
 }
 
 class SystemTtsPreferences {
-  const SystemTtsPreferences({this.engine, this.rate = 1});
+  const SystemTtsPreferences({this.engine, this.rate = 1, this.volume});
   final String? engine;
   final double rate;
+
+  /// 0..1 maps to libspeechd -100..100; null preserves the daemon default.
+  final double? volume;
+  double get safeVolume => volume?.isFinite == true ? volume!.clamp(0, 1) : 1;
 
   static Future<SystemTtsPreferences> load() async {
     final sp = await SharedPreferences.getInstance();
     final rate = sp.getDouble('system_tts_rate') ?? 1;
     return SystemTtsPreferences(
       engine: sp.getString('system_tts_engine'),
-      rate: rate.isFinite ? rate.clamp(0.5, 2) : 1,
+      volume: sp.containsKey('system_tts_volume')
+          ? SystemTtsPreferences(
+              volume: sp.getDouble('system_tts_volume'),
+            ).safeVolume
+          : null,
+      rate: rate.isFinite ? rate.clamp(0.5, 3) : 1,
     );
   }
 
@@ -85,6 +128,7 @@ class SystemTtsPreferences {
       await sp.setString('system_tts_engine', engine!);
     }
     await sp.setDouble('system_tts_rate', rate);
+    if (volume != null) await sp.setDouble('system_tts_volume', safeVolume);
   }
 }
 
@@ -94,6 +138,7 @@ class SystemTtsBook {
   SystemTtsBook({
     required this.bookId,
     required this.title,
+    this.coverUrl = '',
     required List<Chapter> chapters,
     required this.startIndex,
     required this.initialContent,
@@ -101,10 +146,24 @@ class SystemTtsBook {
     this.localOnly = false,
     this.textLoader,
     this.cache,
-  }) : chapters = List.unmodifiable(chapters);
+    TextReplacementSnapshot? replacementSnapshot,
+    TextReplacementStore? replacementStore,
+    this.displayResolver,
+    this.historyStore,
+  }) : replacementStore = replacementStore ?? TextReplacementStore.instance,
+       replacementSnapshot =
+           replacementSnapshot ??
+           (replacementStore ?? TextReplacementStore.instance).snapshot,
+       chapters = List.unmodifiable(chapters);
 
   final String bookId;
   final String title;
+
+  /// 当前书的封面地址：交给 `ListenKeepAliveService` 当通知大图与媒体卡封面，
+  /// 与听书走同一条通路（官方 `dn2/i.java` 的 `setLargeIcon`）。空串时退回
+  /// 应用图标。
+  final String coverUrl;
+
   final List<Chapter> chapters;
   final int startIndex;
   final ChapterContent initialContent;
@@ -112,10 +171,45 @@ class SystemTtsBook {
   final bool localOnly;
   final Future<String> Function(Chapter)? textLoader;
   final ChapterCache? cache;
+  final ReaderStore? historyStore;
+
+  String get initialChapterId => chapters[startIndex].itemId;
+  final TextReplacementSnapshot replacementSnapshot;
+  final TextReplacementStore replacementStore;
+
+  /// Optional final-display resolver shared with the reader. When present it
+  /// must return a result whose `source` is [content] (the immutable original)
+  /// and whose `content` is the AI/custom display text.
+  final Future<TextReplacementResult> Function(
+    ChapterContent content,
+    Chapter chapter,
+  )?
+  displayResolver;
+
+  Future<TextReplacementResult> loadDisplay(
+    int index, {
+    BackendRequest? request,
+    TextReplacementCancellation? cancellation,
+  }) async {
+    final content = await load(index, request: request);
+    final resolver = displayResolver;
+    if (resolver != null) return resolver(content, chapters[index]);
+    return TextReplacementEngine.instance.transform(
+      source: content,
+      chapterTitle: chapters[index].title,
+      snapshot: replacementSnapshot,
+      cancellation: cancellation,
+    );
+  }
 
   Future<ChapterContent> load(int index, {BackendRequest? request}) async {
-    if (index == startIndex) return initialContent;
     final chapter = chapters[index];
+    // The reader loads the style store before creating this book. Narration
+    // only reads its edits, including after the reader page has closed.
+    final styles = ReaderStyleStore.instance;
+    final edited = styles.chapterContentEdit(bookId, chapter.itemId);
+    if (edited != null) return ChapterContent.fromCacheText(edited);
+    if (chapter.itemId == initialChapterId) return initialContent;
     final loader = textLoader;
     if (localOnly) {
       if (loader == null) throw StateError('本地书籍正文不可用');
@@ -156,20 +250,38 @@ class SystemTtsBook {
 // utterance IDs reject late callbacks after pause, chapter changes or shutdown.
 class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   SystemTtsPlayback(this.book, {required this.beforePlay, required this.onStop})
-    : index = book.startIndex;
-
-  // Speech lifetime is independent of remote-control ownership: video binds
-  // its handler before the app scope pauses narration. Only a newer speech
-  // session may replace the engine owner; direct UI resume may reclaim remotes.
-  static SystemTtsPlayback? _active;
-  bool get _ownsSpeech => identical(_active, this);
+    : index = book.startIndex,
+      _chapters = book.chapters,
+      _history = ReaderHistory(book.historyStore ?? LibraryStore.instance);
 
   final SystemTtsBook book;
+  List<Chapter> _chapters;
+  List<Chapter> get chapters => _chapters;
+  int get canonicalIndex => _chapters.isEmpty || book.chapters.isEmpty
+      ? 0
+      : ReaderChapterOrder.instance.indexOfChapter(
+          book.chapters,
+          chapter.itemId,
+        );
+  final ReaderHistory _history;
+  Future<void> _historyWrites = Future<void>.value();
+  VoidCallback? _unsubscribeOrder;
+  Timer? _historyTimer;
+  TextReplacementResult? _displayContent;
   final Future<void> Function() beforePlay;
   final VoidCallback onStop;
   int index;
   bool loading = false;
   bool wantPlay = false;
+  // 上次暂停是被系统临时抢焦点（来电、导航）造成的：焦点交还时收到
+  // focus_resume 就自动续播。用户手动暂停会清掉它，电话里自己停下的
+  // 不会被误恢复。
+  bool _resumeOnFocusGain = false;
+  int? _visibilityResumeGeneration;
+  Future<void> _visibilityPause = Future<void>.value();
+  // 焦点已交还（收到 focus_resume），但当时 app 还在后台、不允许出声：
+  // 记下来等回到前台再补。否则 resume() 的 _allowed 闸会把它直接吞掉。
+  bool _pendingFocusResume = false;
   bool closed = false;
   bool completed = false;
   String? error;
@@ -180,29 +292,66 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
   int _generation = 0;
   int _serial = 0;
   int _maxLength = 300;
-  String? _id;
+
+  /// Utterances already handed to the engine, keyed by utterance id. One
+  /// sentence each: most Chinese voices never report progress inside an
+  /// utterance, so the sentence is the finest wash the reader can get.
+  final Map<String, ({int start, int end})> _queued = {};
+
+  /// Id of the utterance the engine has started. Events from utterances still
+  /// waiting in its queue must not move the highlight.
+  String? _speakingId;
+
+  /// First character not yet handed to the engine.
+  int _cursor = 0;
+
+  /// The next `speak` must replace the engine queue instead of appending.
+  bool _flushing = true;
   bool _ready = false;
   bool _started = false;
+
+  /// Whether the current piece has reported an `onRangeStart`. This no longer
+  /// decides the wash — a piece is one sentence — but it keeps [_offset]
+  /// tracking the voice inside a long sentence, so progress and the follow
+  /// page do not lag behind by a whole sentence.
+  bool _rangeSeen = false;
+  bool _rangeCapable = false;
   bool _appActive = true;
   StreamSubscription<dynamic>? _subscription;
   Future<void> _notificationQueue = Future<void>.value();
+  Future<void> _pumps = Future<void>.value();
+  Future<void> _engineQueue = Future<void>.value();
   Future<void>? _closeFuture;
   BackendRequest? _loadRequest;
+  TextReplacementCancellation? _replacementCancellation;
 
-  Chapter get chapter => book.chapters[index];
+  Chapter get chapter => _chapters[index];
   double get progress =>
       _text.isEmpty ? 0 : (_offset / _text.length).clamp(0, 1);
   bool get _allowed =>
-      _appActive || AudioPreferences.instance.backgroundPlayback.value;
+      !(isLinuxDesktop && DesktopSystemSession.instance.suspended) &&
+      (_appActive || AudioPreferences.instance.backgroundPlayback.value);
+
+  final String _mediaOwner = NativePlayer.allocateRemoteOwner();
 
   void start() {
     if (_started || closed) return;
     _started = true;
-    _active = this;
+    // Rule updates can occur while this book waits for history or ownership,
+    // before this session has subscribed to future changes.
+    if (book.replacementStore.snapshot.revision !=
+        book.replacementSnapshot.revision) {
+      _replacementChanged();
+      return;
+    }
     WidgetsBinding.instance.addObserver(this);
+    if (isLinuxDesktop) {
+      DesktopSystemSession.instance.addListener(_systemSessionChanged);
+    }
+    book.replacementStore.changes.addListener(_replacementChanged);
     _appActive =
         WidgetsBinding.instance.lifecycleState == null ||
-        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+        playbackAppIsActive(WidgetsBinding.instance.lifecycleState!);
     AudioPreferences.instance.backgroundPlayback.addListener(
       _preferencesChanged,
     );
@@ -212,53 +361,133 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
         if (!closed) unawaited(_fail(e));
       },
     );
-    NativePlayer.setRemoteCommandHandler(onAction: _handleRemoteAction);
-    unawaited(openChapter(index, offset: book.startOffset));
+    NativePlayer.setRemoteCommandHandler(
+      owner: _mediaOwner,
+      onSetting: (property, value) async {
+        if (closed) throw StateError('Closed TTS');
+        await SystemTts._call<void>(
+          property == 'Volume' ? 'setVolume' : 'setRate',
+          {property == 'Volume' ? 'volume' : 'rate': value},
+        );
+        if (closed) throw StateError('Closed TTS');
+        final settings = await SystemTts._call<Map>('getPlaybackSettings');
+        return (settings![property == 'Volume' ? 'volume' : 'rate'] as num)
+            .toDouble();
+      },
+      onAction: (action) {
+        if (closed) return;
+        switch (action) {
+          case 'interruptionPause':
+            unawaited(_pauseForInterruption());
+          case 'interruptionResume':
+            if (_resumeOnFocusGain) {
+              if (_allowed) {
+                unawaited(resume());
+              } else {
+                _pendingFocusResume = true;
+              }
+            }
+          case 'play':
+            unawaited(resume());
+          case 'pause':
+            unawaited(pause());
+          case 'playPause':
+            unawaited(toggle());
+          case 'prev':
+            unawaited(openChapter(index - 1));
+          case 'next':
+            unawaited(openChapter(index + 1));
+          case 'stop':
+            onStop();
+        }
+      },
+    );
+    unawaited(_startOrdered());
   }
 
-  bool get _ownsRemote =>
-      NativePlayer.ownsRemoteCommandHandler(_handleRemoteAction);
-
-  void _handleRemoteAction(String action) {
-    if (closed || !_ownsSpeech || !_ownsRemote) return;
-    switch (action) {
-      case 'play':
-        unawaited(resume());
-      case 'pause':
-        if (wantPlay || loading || _id != null) unawaited(pause());
-      case 'playPause':
-        unawaited(toggle());
-      case 'prev':
-        unawaited(openChapter(index - 1));
-      case 'next':
-        unawaited(openChapter(index + 1));
-      case 'stop':
-        onStop();
+  Future<void> _startOrdered() async {
+    try {
+      await ReaderChapterOrder.instance.load();
+      if (closed) return;
+      final chapterId = chapter.itemId;
+      _chapters = ReaderChapterOrder.instance.chapters(
+        book.bookId,
+        book.chapters,
+      );
+      index = ReaderChapterOrder.instance.indexOfChapter(
+        _chapters,
+        chapterId,
+        fallback: index,
+      );
+      _unsubscribeOrder = ReaderChapterOrder.instance.subscribe(
+        book.bookId,
+        _orderChanged,
+      );
+      _historyTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+        if (wantPlay && !loading) unawaited(_persistProgress());
+      });
+      await openChapter(index, offset: book.startOffset);
+    } catch (e) {
+      if (!closed) await _fail(e);
     }
+  }
+
+  Future<void> _orderChanged() async {
+    if (closed || _chapters.isEmpty) return;
+    final chapterId = chapter.itemId;
+    _chapters = ReaderChapterOrder.instance.chapters(
+      book.bookId,
+      book.chapters,
+    );
+    index = ReaderChapterOrder.instance.indexOfChapter(
+      _chapters,
+      chapterId,
+      fallback: index,
+    );
+    // The engine only queues sentences from this identity. Remapping its
+    // index leaves the spoken character and queued sentences untouched.
+    _publish();
+    await _persistProgress();
   }
 
   Future<void> openChapter(int next, {int offset = 0}) async {
-    if (closed || !_ownsSpeech || next < 0 || next >= book.chapters.length) {
-      return;
-    }
-    NativePlayer.setRemoteCommandHandler(onAction: _handleRemoteAction);
+    IosAudioSession.cancelInterruption(_mediaOwner);
+    if (closed || next < 0 || next >= _chapters.length) return;
+    final target = _chapters[next];
+    unawaited(_persistProgress());
     final token = ++_generation;
     _loadRequest?.cancel();
+    _replacementCancellation?.cancel();
+    final cancellation = _replacementCancellation =
+        TextReplacementCancellation();
     final request = _loadRequest = BackendRequest();
-    _id = null;
+    _resetQueue(_offset);
     wantPlay = _allowed;
     loading = true;
     completed = false;
     error = null;
     index = next;
     _text = '';
+    _displayContent = null;
+    // The old piece belongs to the previous chapter's coordinates; keeping it
+    // would let the reader paint a range that now points into other text.
+    _pieceStart = 0;
+    _pieceEnd = 0;
     _offset = offset;
     _publish();
     try {
-      await SystemTts.stop();
-      if (closed || !_ownsRemote || token != _generation) return;
+      await _engineCall<void>(() => SystemTts.stop());
+      if (closed || token != _generation) return;
+      final sourceIndex = book.chapters.indexWhere(
+        (c) => c.itemId == target.itemId,
+      );
+      if (sourceIndex < 0) throw StateError('章节已不在目录中');
       final content = await book
-          .load(next, request: request)
+          .loadDisplay(
+            sourceIndex,
+            request: request,
+            cancellation: cancellation,
+          )
           .timeout(
             const Duration(seconds: 30),
             onTimeout: () {
@@ -266,47 +495,67 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
               throw TimeoutException('正文加载超时');
             },
           );
-      if (closed || !_ownsRemote || token != _generation) return;
-      _text = SystemTtsBook.plainText(content, chapter.title);
+      if (closed || token != _generation) return;
+      _displayContent = content;
+      _text = content
+          .bodyBlocks(chapter.title)
+          .whereType<ChapterParagraph>()
+          .map((p) => p.text)
+          .join('\n');
       if (_text.trim().isEmpty) throw StateError('本章没有可朗读的文字');
       _offset = _safeOffset(_offset.clamp(0, _text.length));
       loading = false;
+      unawaited(_persistProgress());
       if (wantPlay) {
         await _begin(token);
       } else {
         _publish();
       }
     } catch (e) {
-      if (!closed && _ownsRemote && token == _generation) await _fail(e);
+      if (!closed && token == _generation) await _fail(e);
     } finally {
       if (identical(_loadRequest, request)) _loadRequest = null;
     }
   }
 
   Future<void> _begin(int token) async {
-    if (!_current(token)) return;
     await beforePlay();
     if (!_current(token)) return;
+    if (isMediaDesktop) NativePlayer.claimRemoteOwner(_mediaOwner);
+    if (isIOSPlatform) {
+      NativePlayer.claimRemoteOwner(_mediaOwner);
+      if (!await IosAudioSession.prepare(owner: _mediaOwner, mode: 'audio')) {
+        if (_current(token)) {
+          wantPlay = false;
+          loading = false;
+          _publish();
+        }
+        return;
+      }
+      if (!_current(token)) return;
+    }
     if (!_ready) {
       loading = true;
       _publish();
       final prefs = await SystemTtsPreferences.load();
+      if (!_current(token)) return;
+      // A pending pause/stop must land before a new engine starts, but the
+      // initialization itself stays cancellable: pause() must not wait for a
+      // slow engine handshake before it can invalidate this generation.
+      await _engineQueue;
       if (!_current(token)) return;
       _maxLength = (await SystemTts.initialize(prefs)).clamp(2, 300);
       if (!_current(token)) return;
       _ready = true;
     }
     loading = false;
-    await _speak(token);
+    _resetQueue(_offset);
+    _schedulePump(token);
+    await _pumps;
   }
 
   bool _current(int token) =>
-      !closed &&
-      _ownsSpeech &&
-      _ownsRemote &&
-      token == _generation &&
-      wantPlay &&
-      _allowed;
+      !closed && token == _generation && wantPlay && _allowed;
 
   int _safeOffset(int offset) {
     if (offset > 0 && offset < _text.length) {
@@ -316,78 +565,185 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     return offset;
   }
 
-  Future<void> _speak(int token) async {
-    if (!_current(token)) return;
-    if (_offset >= _text.length) {
-      if (index + 1 < book.chapters.length) {
-        await openChapter(index + 1);
-      } else {
-        completed = true;
-        await pause();
+  /// Drops the engine side of the session and rewinds the enqueue cursor.
+  void _resetQueue(int offset) {
+    _queued.clear();
+    _speakingId = null;
+    _cursor = offset;
+    _flushing = true;
+  }
+
+  /// Keeps the engine queue one sentence ahead of the voice.
+  ///
+  /// Speaking a sentence and waiting for `done` before the next one leaves an
+  /// audible hole every few seconds, so the next utterance is appended while
+  /// the current one plays. One ahead is enough to hide the start latency and
+  /// still stops promptly.
+  Future<void> _pump(int token) async {
+    // Re-checked per sentence: a pause inside the loop must not enqueue more.
+    while (_current(token) && _queued.length < 2) {
+      final range = nextSentenceRange(_text, _cursor, maxLength: _maxLength);
+      if (range == null) return;
+      _cursor = range.end;
+      final id = '${identityHashCode(this)}-${++_serial}';
+      _queued[id] = range;
+      final flush = _flushing;
+      if (flush) {
+        _flushing = false;
+        // The first utterance of a position is the one that will speak, so it
+        // owns the reader from here on: some engines never fire `onStart`, and
+        // their range callbacks would otherwise have no owner to attach to.
+        _show(id, range);
+        // Android 15+ requires foreground eligibility before requesting audio
+        // focus.
+        await _notificationQueue;
+        if (!_current(token) || !_queued.containsKey(id)) return;
       }
-      return;
+      await _engineCall<void>(
+        () => SystemTts.speak(
+          _text.substring(range.start, range.end),
+          id,
+          queue: !flush,
+        ),
+      );
+      if (!_current(token)) return;
     }
-    _pieceStart = _offset;
-    var end = _safeOffset((_offset + _maxLength).clamp(0, _text.length));
-    // Short sentence-sized requests bound the rewind on engines without range
-    // callbacks. Never split a UTF-16 surrogate pair at either boundary.
-    for (var i = end - 1; i > _offset; i--) {
-      if ('。！？!?；;\n'.contains(_text[i])) {
-        end = i + 1;
-        break;
-      }
-    }
-    _pieceEnd = end;
-    final id = '${identityHashCode(this)}-${++_serial}';
-    _id = id;
+  }
+
+  /// Speak/pause/stop calls share one queue so a late pause/stop can never land
+  /// after the next resume's speak and silence it.
+  Future<T> _engineCall<T>(Future<T> Function() call) {
+    final next = _engineQueue.then((_) => call());
+    _engineQueue = next.then<void>((_) {}).catchError((Object _) {});
+    return next;
+  }
+
+  /// Serializes [_pump]. Two overlapping runs would append a sentence behind
+  /// the one a pending flush is about to replace: the engine drops it and the
+  /// reader waits for a `done` that never comes.
+  void _schedulePump(int token) {
+    _pumps = _pumps.then((_) => _pump(token)).catchError((Object e) async {
+      if (!closed && token == _generation) await _fail(e);
+    });
+  }
+
+  /// Points the reader at [id] and publishes its sentence.
+  void _show(String id, ({int start, int end}) range) {
+    if (_rangeSeen) _rangeCapable = true;
+    _rangeSeen = false;
+    _speakingId = id;
+    _pieceStart = range.start;
+    _pieceEnd = range.end;
+    _offset = range.start;
     _publish();
-    // Android 15+ requires foreground eligibility before requesting audio focus.
-    await _notificationQueue;
-    if (!_current(token) || _id != id) return;
-    await SystemTts.speak(_text.substring(_pieceStart, end), id);
+  }
+
+  MapEntry<String, ({int start, int end})>? _earliest() {
+    MapEntry<String, ({int start, int end})>? best;
+    for (final entry in _queued.entries) {
+      if (best == null || entry.value.start < best.value.start) best = entry;
+    }
+    return best;
+  }
+
+  Future<void> _advance(int token) async {
+    if (!_current(token)) return;
+    if (index + 1 < _chapters.length) {
+      await openChapter(index + 1);
+    } else {
+      completed = true;
+      await pause();
+    }
   }
 
   void _event(dynamic value) {
-    if (closed || !_ownsSpeech || value is! Map) return;
-    if (value['type'] == 'interrupted' && value['id'] == null) {
-      unawaited(pause());
+    if (closed || value is! Map) return;
+    if (value['type'] == 'interrupted') {
+      // 旧事件没有 keepFocus 字段，按临时打断处理以兼容既有调用方。
+      if (value['keepFocus'] == false) {
+        unawaited(_stopForFocusLoss());
+      } else {
+        // 焦点被临时抢走（来电、导航提示）：停朗读但**不弃焦点**，等系统
+        // 交还焦点时的 focus_resume 自动续播。带不带 id 都一样处理。
+        unawaited(_pauseForInterruption());
+      }
       return;
     }
-    if (_id == null || value['id'] != _id) return;
+    if (value['type'] == 'engine_stopped') {
+      unawaited(_fail(StateError('朗读引擎已停止，请重试')));
+      return;
+    }
+    if (value['type'] == 'focus_resume') {
+      if (!_resumeOnFocusGain) return;
+      if (_allowed) {
+        _resumeOnFocusGain = false;
+        unawaited(resume());
+      } else {
+        // 挂断那一下人还在通话界面或锁屏上：等回到前台再补。
+        _pendingFocusResume = true;
+      }
+      return;
+    }
+    final id = value['id'];
+    if (id is! String) return;
+    final range = _queued[id];
+    // A queued utterance that has not started yet, or a callback from the
+    // piece that is already behind us: neither may move the reader.
+    if (range == null && id != _speakingId) return;
     switch (value['type']) {
+      case 'start':
+        if (range != null) _show(id, range);
+        _schedulePump(_generation);
       case 'range':
         final start = value['start'];
-        if (start is int && start >= 0 && start < _pieceEnd - _pieceStart) {
-          _offset = _safeOffset(_pieceStart + start);
-          _publish(notification: false);
+        if (range == null ||
+            id != _speakingId ||
+            start is! int ||
+            start < 0 ||
+            start >= range.end - range.start) {
+          return;
         }
+        _rangeSeen = true;
+        _offset = _safeOffset(range.start + start);
+        _publish(notification: false);
       case 'done':
-        _id = null;
-        _offset = _pieceEnd;
-        final token = _generation;
-        unawaited(
-          _speak(token).catchError((Object e) async {
-            if (!closed && _ownsRemote && token == _generation) await _fail(e);
-          }),
-        );
+        _queued.remove(id);
+        if (_speakingId == id) _speakingId = null;
+        if (range != null) _offset = range.end;
+        // Engines that never call `onRangeStart` still fire `done`, so the
+        // highlight is advanced here as well — the next sentence is already
+        // playing by the time this lands.
+        final next = _earliest();
+        if (next != null) {
+          _show(next.key, next.value);
+        } else if (nextSentenceRange(_text, _cursor, maxLength: _maxLength) ==
+            null) {
+          final token = _generation;
+          unawaited(_advance(token));
+          return;
+        }
+        _schedulePump(_generation);
       case 'error':
         unawaited(_fail(StateError('引擎朗读失败，请检查音色或网络后重试')));
-      case 'interrupted':
-        unawaited(pause());
     }
   }
 
   Future<void> toggle() => wantPlay ? pause() : resume();
 
   Future<void> resume() async {
-    if (closed || !_ownsSpeech || wantPlay || !_allowed) return;
-    NativePlayer.setRemoteCommandHandler(onAction: _handleRemoteAction);
+    IosAudioSession.cancelInterruption(_mediaOwner);
+    if (closed || wantPlay || !_allowed) return;
+    _pendingFocusResume = false;
+    _resumeOnFocusGain = false;
     if (_text.isEmpty) {
       await openChapter(index, offset: _offset);
       return;
     }
     final token = ++_generation;
     wantPlay = true;
+    if (isLinuxDesktop || isIOSPlatform) {
+      NativePlayer.claimRemoteOwner(_mediaOwner);
+    }
     error = null;
     if (completed) {
       _offset = 0;
@@ -396,32 +752,154 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     try {
       await _begin(token);
     } catch (e) {
-      if (!closed && _ownsRemote && token == _generation) await _fail(e);
+      if (!closed && token == _generation) await _fail(e);
     }
   }
 
+  /// 用户主动暂停（阅读页胶囊、听书面板的暂停钮）。
+  ///
+  /// 和被打断不一样：用户按停之后可能去放音乐、打游戏，这时还占着音频焦点
+  /// 会让蓝牙播放键、媒体通知都指向这个已经停下的朗读。所以这里照旧 `stop()`，
+  /// 把焦点交还；`_pauseForInterruption` 才保留焦点等系统交还后自动续播。
   Future<void> pause() async {
-    if (closed || !_ownsSpeech) return;
+    IosAudioSession.cancelInterruption(_mediaOwner);
+    _visibilityResumeGeneration = null;
+    if (closed) return;
+    // 用户（或任何非焦点路径）主动暂停：清掉「挂断后自动续播」的意图，
+    // 电话里自己按停的，挂断后不会被复活。
+    _resumeOnFocusGain = false;
+    _pendingFocusResume = false;
+    await _halt(keepFocus: false);
+    await _persistProgress();
+  }
+
+  /// 焦点被临时抢走（来电、导航提示）造成的暂停：记下打断前是否在播，
+  /// 焦点交还（focus_resume）时据此续播。用户手动暂停会清掉这个意图。
+  Future<void> _pauseForInterruption() async {
+    if (closed || (!wantPlay && !loading)) return;
+    if (wantPlay) _resumeOnFocusGain = true;
+    await _halt(keepFocus: true);
+  }
+
+  /// 永久丢失焦点（其他应用接管媒体音频、拔耳机）后不能等 GAIN：旧焦点
+  /// 已经交还，系统不会再发恢复事件。下次播放必须重新初始化引擎并重新
+  /// 申请焦点，否则在线引擎可能继续“成功”朗读但实际没有输出。
+  Future<void> _stopForFocusLoss() async {
+    if (closed) return;
+    _resumeOnFocusGain = false;
+    _pendingFocusResume = false;
+    _ready = false;
+    await _halt(keepFocus: false);
+  }
+
+  /// [keepFocus] 为真时停朗读但**不放弃音频焦点**：一旦弃了，系统在对方
+  /// 说完后就不会再发 GAIN，自动续播永远等不到。只有「被打断」这一种暂停
+  /// 需要它；用户手动暂停与出错停下都交还焦点。
+  Future<void> _halt({required bool keepFocus}) async {
     ++_generation;
     _loadRequest?.cancel();
-    _id = null;
+    _resetQueue(_offset);
     wantPlay = false;
     loading = false;
     _publish();
     try {
-      await SystemTts.stop();
+      await _engineCall<void>(
+        () => keepFocus ? SystemTts.pause() : SystemTts.stop(),
+      );
     } catch (_) {}
   }
 
   Future<void> _fail(Object e) async {
-    if (closed || !_ownsRemote) return;
+    if (closed) return;
     error = SystemTts.errorMessage(e);
     _ready = false;
     await pause();
   }
 
+  ({int offset, int length})? _readingPosition() {
+    final display = _displayContent;
+    if (display == null || _text.isEmpty) return null;
+    final source = display.source;
+    final body = source.withoutLeadingTitle(chapter.title);
+    var sourceStart = chapter.title.isEmpty ? 0 : chapter.title.length + 1;
+    var spokenStart = 0;
+    var sourceOffset = sourceStart;
+    var found = false;
+    var sourceCursor = 0;
+    for (final block in body.blocks) {
+      final sourceLength = block.readerText.length;
+      if (block is ChapterParagraph) {
+        while (sourceCursor < source.blocks.length &&
+            !identical(source.blocks[sourceCursor], block)) {
+          sourceCursor++;
+        }
+        final originalIndex = sourceCursor < source.blocks.length
+            ? sourceCursor++
+            : source.blocks.indexOf(block);
+        if (originalIndex < 0 ||
+            originalIndex >= display.content.blocks.length) {
+          sourceStart += sourceLength + 1;
+          continue;
+        }
+        final shown = display.content.blocks[originalIndex] as ChapterParagraph;
+        final end = spokenStart + shown.text.length;
+        if (!found && _offset <= end) {
+          final local = (_offset - spokenStart).clamp(0, shown.text.length);
+          sourceOffset =
+              sourceStart +
+              (display.paragraphMaps[originalIndex]?.toSource(
+                    local,
+                    bias: TextBoundaryBias.start,
+                  ) ??
+                  local);
+          found = true;
+        }
+        spokenStart = end + 1;
+      }
+      sourceStart += sourceLength + 1;
+    }
+    final length = (sourceStart - 1).clamp(0, 0x7fffffff);
+    return (
+      offset: (found ? sourceOffset : length).clamp(0, length),
+      length: length,
+    );
+  }
+
+  Future<void> _persistProgress() {
+    final position = _readingPosition();
+    if (position == null || loading || _chapters.isEmpty) return _historyWrites;
+    final snapshot = <String, dynamic>{
+      'id': book.bookId,
+      'bookId': book.bookId,
+      'kind': 'book',
+      'title': book.title,
+      'cover': book.coverUrl,
+      'chapterId': chapter.itemId,
+      'episode': index,
+      'chapterCount': _chapters.length,
+      'positionVersion': 2,
+      'textOffset': position.offset,
+      'position': 0.0,
+      'maxScroll': 0.0,
+      'progress':
+          (index +
+              (position.length > 0 ? position.offset / position.length : 0)) /
+          _chapters.length,
+      'time': DateTime.now().millisecondsSinceEpoch,
+    };
+    final operation = _historyWrites.then((_) async {
+      final previous = await _history.load(book.bookId);
+      await _history.save({
+        if (previous?['kind'] == 'book') ...previous!,
+        ...snapshot,
+      }, createHistory: true);
+    });
+    _historyWrites = operation.catchError((Object _) {});
+    return _historyWrites;
+  }
+
   void _publish({bool notification = true}) {
-    if (closed || !_ownsSpeech) return;
+    if (closed) return;
     ListeningSession.instance.update(
       bookId: book.bookId,
       chapterId: chapter.itemId,
@@ -430,29 +908,52 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
       duration: Duration.zero,
       playing: wantPlay && !loading && error == null,
       textProgress: progress,
-      // The piece being spoken is one sentence (see _speak's sentence-sized
-      // split). Before the first piece the range is empty: no highlight.
-      sentenceRange: _pieceEnd > _pieceStart
-          ? (start: _pieceStart, end: _pieceEnd)
-          : null,
+      textReplacementRevision: book.replacementSnapshot.revision,
+      sentenceRange: sentenceHighlightRange(
+        _text,
+        offset: _offset,
+        pieceStart: _pieceStart,
+        pieceEnd: _pieceEnd,
+        precise: _rangeCapable || _rangeSeen,
+      ),
     );
+    if (completed) ListeningSession.instance.markCompleted();
     notifyListeners();
-    if (notification && _ownsRemote) {
+    if (notification) {
       _notificationQueue = _notificationQueue.then((_) async {
-        if (closed || !_ownsRemote) return;
-        if (!AudioPreferences.instance.backgroundPlayback.value) {
-          await NativePlayer.stopListenForeground();
+        if (closed) return;
+        if (!isLinuxDesktop &&
+            !AudioPreferences.instance.backgroundPlayback.value &&
+            (!isIOSPlatform || !_appActive)) {
+          await NativePlayer.stopListenForeground(owner: _mediaOwner);
         } else {
           await NativePlayer.startListenForeground(
+            owner: _mediaOwner,
+            linuxTts: true,
+            minimumRate: 0.25,
+            maximumRate: 4,
             title: book.title,
             episode: '系统朗读 · ${chapter.title}',
+            chapterId: chapter.itemId,
+            coverUrl: book.coverUrl,
             playing: wantPlay && !loading && error == null,
             hasPrev: index > 0,
-            hasNext: index + 1 < book.chapters.length,
+            hasNext: index + 1 < _chapters.length,
           );
         }
       });
     }
+  }
+
+  void _replacementChanged() {
+    if (closed ||
+        book.replacementStore.snapshot.revision ==
+            book.replacementSnapshot.revision) {
+      return;
+    }
+    // The owner also closes this session; close() is idempotent.
+    unawaited(close());
+    onStop();
   }
 
   void _preferencesChanged() {
@@ -464,27 +965,77 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  void _systemSessionChanged() {
+    if (DesktopSystemSession.instance.suspended) _ready = false;
+    didChangeAppLifecycleState(DesktopSystemSession.instance.lifecycle);
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _appActive = state == AppLifecycleState.resumed;
-    if (!_allowed) unawaited(pause());
+    _appActive = playbackAppIsActive(state);
+    if (isLinuxDesktop && state == AppLifecycleState.detached) {
+      _visibilityResumeGeneration = null;
+      unawaited(close());
+      return;
+    }
+    if (isLinuxDesktop) {
+      if (!_allowed && wantPlay) {
+        _visibilityPause = _pauseForInterruption();
+        _visibilityResumeGeneration = _generation;
+      } else if (_allowed && _visibilityResumeGeneration != null) {
+        unawaited(_resumeAfterVisibility());
+      }
+      return;
+    }
+    if (!_allowed) {
+      // 切后台不是用户想停朗读（电话期间几乎必然走这一条）：按系统打断
+      // 处理，等回到前台时若有欠下的 focus_resume 就补上续播。
+      unawaited(_pauseForInterruption());
+    } else if (_pendingFocusResume) {
+      _pendingFocusResume = false;
+      if (_resumeOnFocusGain) {
+        _resumeOnFocusGain = false;
+        unawaited(resume());
+      }
+    }
+  }
+
+  Future<void> _resumeAfterVisibility() async {
+    final generation = _visibilityResumeGeneration;
+    await _visibilityPause;
+    if (closed ||
+        !_allowed ||
+        !NativePlayer.ownsRemoteOwner(_mediaOwner) ||
+        generation == null ||
+        generation != _generation ||
+        _visibilityResumeGeneration != generation) {
+      return;
+    }
+    _visibilityResumeGeneration = null;
+    await resume();
   }
 
   Future<void> close() => _closeFuture ??= _close();
 
   Future<void> _close() async {
-    final ownedSpeech = _ownsSpeech;
-    if (ownedSpeech) _active = null;
+    final saved = _persistProgress();
+    _unsubscribeOrder?.call();
+    _unsubscribeOrder = null;
+    _historyTimer?.cancel();
     closed = true;
+    _replacementCancellation?.cancel();
+    book.replacementStore.changes.removeListener(_replacementChanged);
     ++_generation;
     _loadRequest?.cancel();
-    _id = null;
+    _resetQueue(_offset);
     wantPlay = false;
+    DesktopSystemSession.instance.removeListener(_systemSessionChanged);
     WidgetsBinding.instance.removeObserver(this);
     AudioPreferences.instance.backgroundPlayback.removeListener(
       _preferencesChanged,
     );
-    if (ownedSpeech) ListeningSession.instance.clear();
+    NativePlayer.clearRemoteCommandHandler(owner: _mediaOwner);
+    ListeningSession.instance.clear();
     notifyListeners();
     // Do not await the EventChannel cancel: awaiting a platform-stream
     // subscription cancel stalls every later await in this zone (widget
@@ -493,11 +1044,11 @@ class SystemTtsPlayback extends ChangeNotifier with WidgetsBindingObserver {
     unawaited(_subscription?.cancel());
     _subscription = null;
     try {
-      if (ownedSpeech) await SystemTts.shutdown();
+      await _engineCall<void>(() => SystemTts.shutdown());
     } catch (_) {}
+    await saved;
     await _notificationQueue;
-    if (_ownsRemote) await NativePlayer.stopListenForeground();
-    NativePlayer.clearRemoteCommandHandler(owner: _handleRemoteAction);
+    await NativePlayer.stopListenForeground(owner: _mediaOwner);
     dispose();
   }
 }

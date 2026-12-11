@@ -20,7 +20,7 @@ class SignatureClassificationTest(unittest.TestCase):
     def run_verifier(self, output=MISSING_MANIFEST, material=None, abi=None,
                      fixture_abi=None):
         with tempfile.TemporaryDirectory(prefix="fqapp-apk-signature-") as temporary:
-            root = Path(temporary).resolve()
+            root = Path(temporary)
             apk = root / "fixture.apk"
             verify_abi = abi or "arm64-v8a"
             required = verifier.REQUIRED_LIBRARIES_BY_ABI[fixture_abi or verify_abi]

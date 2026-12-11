@@ -1,13 +1,14 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart';
+import 'package:fqapp/services/platform_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/models/media_item.dart';
+import 'package:fqapp/services/app_log.dart';
+import 'package:fqapp/services/audio_preferences.dart';
 import 'package:fqapp/services/native_player.dart';
-import 'package:fqapp/services/ios_media_bridge.dart';
-import 'package:fqapp/services/player_surface.dart';
-import 'package:fqapp/src/rust/api/media.dart';
 import 'package:fqapp/widgets/video_player_chrome.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -19,75 +20,102 @@ void main() {
   late List<MethodCall> calls;
   Completer<Map<String, dynamic>>? createGate;
   Completer<void>? disposeGate;
-  IosMediaBridge? bridge;
-  Completer<MediaSession>? mediaGate;
-  late List<MediaSessionRef> closedLeases;
-  late List<String> cancelledRequests;
-  Object? createError;
-  MediaSession session() => MediaSession(
-    session: MediaSessionRef(id: 'fixture-session', generation: BigInt.from(4)),
-    playbackUrl: 'http://127.0.0.1:8080/_session/fixture/media/fixture-session',
-    contentLength: BigInt.from(64),
-    contentType: 'video/mp4',
-  );
-  void useIosBridge() {
-    bridge = IosMediaBridge(
-      create: ({required requestId, required source, key}) async {
-        expect(source, isA<MediaSource_RemoteHttps>());
-        return mediaGate == null ? session() : await mediaGate!.future;
-      },
-      cancel: ({required requestId}) async {
-        cancelledRequests.add(requestId);
-        return true;
-      },
-      close: ({required session}) async {
-        closedLeases.add(session);
-      },
-    );
-  }
-
-  testWidgets(
-    'keep awake preserves Android and Windows command arguments',
-    (tester) async {
-      await NativePlayer.setKeepScreenOn(true, ownerID: 'page-a');
-      await NativePlayer.setKeepScreenOn(false, ownerID: 'page-a');
-      final awake = calls
-          .where((call) => call.method == 'setKeepScreenOn')
-          .toList();
-      expect(awake.map((call) => call.arguments), [
-        {'on': true},
-        {'on': false},
-      ]);
-    },
-    variant: const TargetPlatformVariant({
-      TargetPlatform.android,
-      TargetPlatform.windows,
-    }),
-  );
+  Completer<void>? seekGate;
+  var acknowledgePlayback = false;
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     calls = [];
-    bridge = null;
-    mediaGate = null;
-    closedLeases = [];
-    cancelledRequests = [];
-    createError = null;
     createGate = null;
     disposeGate = null;
+    seekGate = null;
+    acknowledgePlayback = false;
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(_eventMethods, (_) async => null);
     messenger.setMockMethodCallHandler(_methods, (call) async {
       calls.add(call);
       if (call.method == 'create') {
-        if (createError != null) throw createError!;
         return createGate?.future ?? Future.value({'playerId': 71});
       }
       if (call.method == 'dispose') await disposeGate?.future;
+      if (call.method == 'seek') await seekGate?.future;
+      if (acknowledgePlayback &&
+          (call.method == 'play' || call.method == 'pause')) {
+        await _sendEvent({
+          'playerId': 71,
+          'type': 'playWhenReady',
+          'value': call.method == 'play',
+        });
+      }
       return null;
     });
   });
+
+  test(
+    'Linux transport retains seek payload and rejects stale owners',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final old = NativePlayer.allocateRemoteOwner();
+      final current = NativePlayer.allocateRemoteOwner();
+      final actions = <String>[];
+      final seeks = <int>[];
+      NativePlayer.setRemoteCommandHandler(
+        owner: old,
+        onAction: (_) => fail('stale callback'),
+      );
+      NativePlayer.setRemoteCommandHandler(
+        owner: current,
+        onAction: actions.add,
+        onSeek: seeks.add,
+      );
+      await NativePlayer.startListenForeground(
+        owner: current,
+        title: 'synthetic',
+        episode: 'one',
+        chapterId: 'chapter-one',
+      );
+      expect(calls.last.arguments, containsPair('transportV2', true));
+      expect(calls.last.arguments, containsPair('seekSupported', true));
+      await PlatformChannels.notify(
+        'fqapp/native_player',
+        'onNotificationAction',
+        {'owner': old, 'action': 'pause'},
+      );
+      NativePlayer.clearRemoteCommandHandler(owner: old);
+      for (final action in ['play', 'play', 'pause']) {
+        await PlatformChannels.notify(
+          'fqapp/native_player',
+          'onNotificationAction',
+          {'owner': current, 'action': action},
+        );
+      }
+      await PlatformChannels.notify(
+        'fqapp/native_player',
+        'onNotificationAction',
+        {
+          'owner': current,
+          'action': 'seekTo',
+          'chapterId': 'chapter-one',
+          'positionMs': 4200,
+        },
+      );
+      expect(actions, ['play', 'play', 'pause']);
+      expect(seeks, [4200]);
+      final count = calls.length;
+      await NativePlayer.startListenForeground(
+        owner: old,
+        title: 'late',
+        episode: 'old',
+        chapterId: 'chapter-old',
+      );
+      expect(calls.length, count);
+      await NativePlayer.stopListenForeground(owner: current);
+      expect(calls.last.arguments, {'owner': current});
+      NativePlayer.clearRemoteCommandHandler(owner: current);
+    },
+  );
 
   Future<void> cleanUp(WidgetTester tester, NativePlayer player) async {
     if (find.byType(VideoPlayerChrome).evaluate().isNotEmpty) {
@@ -98,6 +126,9 @@ void main() {
     }
     if (disposeGate != null && !disposeGate!.isCompleted) {
       disposeGate!.complete();
+    }
+    if (seekGate != null && !seekGate!.isCompleted) {
+      seekGate!.complete();
     }
     await player.dispose();
     final messenger =
@@ -113,11 +144,10 @@ void main() {
   void nativeTest(
     String name,
     Future<void> Function(WidgetTester, NativePlayer) body, {
-    bool ios = false,
+    bool audioOnly = false,
   }) {
     testWidgets(name, (tester) async {
-      if (ios) useIosBridge();
-      final player = NativePlayer(mediaBridge: bridge);
+      final player = NativePlayer(audioOnly: audioOnly);
       try {
         await body(tester, player);
       } finally {
@@ -129,192 +159,143 @@ void main() {
   }
 
   nativeTest(
-    'iOS passes only leased URL and closes after actual released event',
+    'global playback targets acknowledged video or claimed audio owner',
     (tester, player) async {
-      final creation = player.create('https://example.invalid/ios.mp4', '0011');
-      await tester.pump();
-      final args =
-          calls.singleWhere((call) => call.method == 'create').arguments as Map;
-      expect(
-        args['cdnUrl'],
-        'http://127.0.0.1:8080/_session/fixture/media/fixture-session',
-      );
-      expect(args['keyHex'], '');
-      expect(args['mediaId'], 'fixture-session');
-      expect(args['mediaGeneration'], '4');
-      await _sendEvent({
-        'playerId': 71,
-        'type': 'created',
-        'value': {'kind': 'iosView', 'playerId': 71},
-      });
-      await tester.pump();
-      expect(await creation, 71);
-      expect(player.surface, isA<IosPlayerSurface>());
-      await player.dispose();
-      expect(closedLeases, isEmpty);
-      await _sendEvent({'playerId': 70, 'type': 'released'});
-      await tester.pump();
-      expect(closedLeases, isEmpty);
-      await _sendEvent({'playerId': 71, 'type': 'released'});
-      await _sendEvent({'playerId': 71, 'type': 'released'});
-      await tester.pump();
-      expect(closedLeases, [session().session]);
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      final owner = NativePlayer.allocateRemoteOwner();
+      final actions = <String>[];
+      try {
+        acknowledgePlayback = true;
+        NativePlayer.setRemoteCommandHandler(
+          owner: owner,
+          onAction: actions.add,
+        );
+        NativePlayer.claimRemoteOwner(owner);
+        await _createPlayer(tester, player);
+        await tester.pumpWidget(_playerApp(player));
+        await tester.pumpAndSettle();
+        await player.play();
+        await NativePlayer.toggleActivePlayback();
+        expect(calls.last.method, 'pause');
+        expect(player.playWhenReady, isFalse);
+        expect(actions, isEmpty);
+        await NativePlayer.toggleActivePlayback();
+        expect(calls.last.method, 'play');
+        expect(player.playWhenReady, isTrue);
+        NativePlayer.claimRemoteOwner(owner);
+        await NativePlayer.toggleActivePlayback();
+        expect(actions, ['playPause']);
+        NativePlayer.clearRemoteCommandHandler(owner: owner);
+        await NativePlayer.toggleActivePlayback();
+        expect(actions, ['playPause']);
+      } finally {
+        NativePlayer.clearRemoteCommandHandler(owner: owner);
+        debugDefaultTargetPlatformOverride = null;
+      }
     },
-    ios: true,
   );
 
-  nativeTest('released before create reply closes lease exactly once', (
+  nativeTest('explicit global pause stays paused after restoring the window', (
     tester,
     player,
   ) async {
-    createGate = Completer<Map<String, dynamic>>();
-    final creation = player
-        .create('https://example.invalid/ios.mp4', '')
-        .then<Object>((value) => value, onError: (Object error) => error);
-    await tester.pump();
-    await _sendEvent({
-      'playerId': 71,
-      'type': 'created',
-      'value': {'kind': 'iosView', 'playerId': 71},
-    });
-    await _sendEvent({'playerId': 71, 'type': 'released'});
-    createGate!.complete({'playerId': 71});
-    await tester.pump();
-    expect(await creation, isStateError);
-    expect(player.isCreated, false);
-    expect(closedLeases, [session().session]);
-  }, ios: true);
-
-  nativeTest(
-    'dispose during media preparation cancels and closes a late lease',
-    (tester, player) async {
-      mediaGate = Completer<MediaSession>();
-      final creation = player
-          .create('https://example.invalid/ios.mp4', '')
-          .then<Object>((value) => value, onError: (Object error) => error);
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    try {
+      acknowledgePlayback = true;
+      await _createPlayer(tester, player);
+      await tester.pumpWidget(_playerApp(player));
+      await tester.pumpAndSettle();
+      await player.play();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
       await tester.pump();
-      await player.dispose();
-      expect(cancelledRequests, hasLength(1));
-      mediaGate!.complete(session());
+      expect(player.playWhenReady, isFalse);
+      await NativePlayer.toggleActivePlayback();
+      expect(player.playWhenReady, isTrue);
+      await NativePlayer.toggleActivePlayback();
+      expect(player.playWhenReady, isFalse);
+      calls.clear();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
-      expect(await creation, isStateError);
-      expect(calls.where((call) => call.method == 'create'), isEmpty);
-      expect(closedLeases, [session().session]);
-    },
-    ios: true,
-  );
-
-  nativeTest('failed native allocation closes lease exactly once', (
-    tester,
-    player,
-  ) async {
-    createError = PlatformException(code: 'creation_failed');
-    final creation = player
-        .create('https://example.invalid/ios.mp4', '')
-        .then<Object>((value) => value, onError: (Object error) => error);
-    await tester.pump();
-    expect(await creation, isA<PlatformException>());
-    await player.dispose();
-    expect(closedLeases, [session().session]);
-  }, ios: true);
-
-  nativeTest(
-    'timed out iOS allocation retains lease until late native release',
-    (tester, player) async {
-      createGate = Completer<Map<String, dynamic>>();
-      final creation = player
-          .create('https://example.invalid/ios.mp4', '')
-          .then<Object>((value) => value, onError: (Object error) => error);
-      await tester.pump();
-      await tester.pump(const Duration(seconds: 11));
-      expect(await creation, isA<TimeoutException>());
-      expect(closedLeases, isEmpty);
-      createGate!.complete({'playerId': 71});
-      await tester.pump();
-      expect(calls.where((call) => call.method == 'dispose'), hasLength(1));
-      expect(closedLeases, isEmpty);
-      await _sendEvent({'playerId': 71, 'type': 'released'});
-      await tester.pump();
-      expect(closedLeases, [session().session]);
-    },
-    ios: true,
-  );
-
-  nativeTest('early release survives pending event expiry until late reply', (
-    tester,
-    player,
-  ) async {
-    createGate = Completer<Map<String, dynamic>>();
-    final creation = player
-        .create('https://example.invalid/ios.mp4', '')
-        .then<Object>((value) => value, onError: (Object error) => error);
-    await tester.pump();
-    await _sendEvent({'playerId': 71, 'type': 'released'});
-    await tester.pump(const Duration(seconds: 31));
-    expect(await creation, isA<TimeoutException>());
-    createGate!.complete({'playerId': 71});
-    await tester.pump();
-    expect(closedLeases, [session().session]);
-  }, ios: true);
-
-  nativeTest('invalid native allocation reply closes its unbound lease', (
-    tester,
-    player,
-  ) async {
-    createGate = Completer<Map<String, dynamic>>();
-    final creation = player
-        .create('https://example.invalid/ios.mp4', '')
-        .then<Object>((value) => value, onError: (Object error) => error);
-    await tester.pump();
-    createGate!.complete({});
-    await tester.pump();
-    expect(await creation, isStateError);
-    expect(closedLeases, [session().session]);
-  }, ios: true);
-
-  nativeTest('iOS created event cannot adopt another player view', (
-    tester,
-    player,
-  ) async {
-    final creation = player.create('https://example.invalid/ios.mp4', '');
-    await tester.pump();
-    await _sendEvent({
-      'playerId': 71,
-      'type': 'created',
-      'value': {'kind': 'iosView', 'playerId': 70},
-    });
-    await tester.pump();
-    expect(player.isCreated, false);
-    await _sendEvent({
-      'playerId': 71,
-      'type': 'created',
-      'value': {'kind': 'iosView', 'playerId': 71},
-    });
-    await tester.pump();
-    expect(await creation, 71);
-    expect((player.surface as IosPlayerSurface).playerId, 71);
+      expect(player.playWhenReady, isFalse);
+      expect(calls.where((call) => call.method == 'play'), isEmpty);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
   });
 
-  nativeTest('iOS created before reply needs no texture id', (
-    tester,
-    player,
-  ) async {
-    createGate = Completer<Map<String, dynamic>>();
-    final creation = player
-        .create('https://example.invalid/ios.mp4', '')
-        .then<Object>((value) => value, onError: (Object error) => error);
-    await tester.pump();
-    await _sendEvent({
-      'playerId': 71,
-      'type': 'created',
-      'value': {'kind': 'iosView', 'playerId': 71},
+  for (final disposeVideo in [false, true]) {
+    nativeTest('retired video falls back to audio (dispose: $disposeVideo)', (
+      tester,
+      player,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      final owner = NativePlayer.allocateRemoteOwner();
+      final actions = <String>[];
+      try {
+        NativePlayer.setRemoteCommandHandler(
+          owner: owner,
+          onAction: actions.add,
+        );
+        NativePlayer.claimRemoteOwner(owner);
+        await _createPlayer(tester, player);
+        await tester.pumpWidget(_playerApp(player));
+        await tester.pumpAndSettle();
+        await player.play();
+        if (disposeVideo) {
+          await player.dispose();
+        } else {
+          // A feed player may remain allocated in the pool after its UI exits.
+          await player.pause();
+          await tester.pumpWidget(const SizedBox.shrink());
+        }
+        calls.clear();
+        await NativePlayer.toggleActivePlayback();
+        expect(actions, ['playPause']);
+        expect(calls.where((call) => call.method == 'play'), isEmpty);
+      } finally {
+        NativePlayer.clearRemoteCommandHandler(owner: owner);
+        debugDefaultTargetPlatformOverride = null;
+      }
     });
-    createGate!.complete({'playerId': 71});
-    await tester.pump();
-    expect(player.isCreated, true);
-    expect(player.textureId, isNull);
-    expect(await creation, 71);
-  });
+  }
+
+  for (final disableVideo in [false, true]) {
+    nativeTest(
+      'pending global replay is cancelled when video retires (disabled: $disableVideo)',
+      (tester, player) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+        try {
+          await _createPlayer(tester, player);
+          await tester.pumpWidget(_playerApp(player));
+          await tester.pumpAndSettle();
+          await player.play();
+          await player.pause();
+          await _sendEvent({
+            'playerId': 71,
+            'type': 'completed',
+            'value': true,
+          });
+          seekGate = Completer<void>();
+          calls.clear();
+          final toggle = NativePlayer.toggleActivePlayback();
+          await tester.pump();
+          expect(calls.where((call) => call.method == 'seek'), hasLength(1));
+          await tester.pumpWidget(
+            disableVideo
+                ? _playerApp(player, enabled: false)
+                : const SizedBox.shrink(),
+          );
+          seekGate!.complete();
+          await tester.pump();
+          await toggle;
+          expect(calls.where((call) => call.method == 'play'), isEmpty);
+          expect(player.playWhenReady, isFalse);
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+        }
+      },
+    );
+  }
 
   nativeTest(
     'disposing before the create reply safely releases its late native id once',
@@ -336,6 +317,54 @@ void main() {
       expect(calls.where((call) => call.method == 'play'), isEmpty);
     },
   );
+
+  nativeTest('a failed native dispose is logged and retried', (
+    tester,
+    player,
+  ) async {
+    createGate = Completer<Map<String, dynamic>>();
+    var disposeAttempts = 0;
+    final warningsBefore = AppLog.instance.entries
+        .where((entry) => entry.tag == 'player-native')
+        .length;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_methods, (call) async {
+      calls.add(call);
+      if (call.method == 'create') {
+        return createGate?.future ?? Future.value({'playerId': 71});
+      }
+      if (call.method == 'dispose') {
+        disposeAttempts++;
+        if (disposeAttempts == 1) {
+          throw PlatformException(code: 'dispose-unavailable');
+        }
+      }
+      return null;
+    });
+
+    final creation = player
+        .create('https://example.invalid/late.mp4', '')
+        .then<Object>((value) => value, onError: (Object error) => error);
+    await tester.pump();
+    await player.dispose();
+    await tester.pump();
+    createGate!.complete({'playerId': 71});
+    for (var i = 0; i < 6 && disposeAttempts < 2; i++) {
+      await tester.pump();
+    }
+    await tester.pump();
+
+    expect(await creation, isStateError);
+    // 失败没有被记忆化：迟到的 create 回复触发的第二次释放成功了。
+    expect(disposeAttempts, 2);
+    expect(
+      AppLog.instance.entries
+          .where((entry) => entry.tag == 'player-native')
+          .length,
+      warningsBefore + 1,
+    );
+  });
 
   nativeTest('all dispose callers wait for the same native release', (
     tester,
@@ -490,6 +519,109 @@ void main() {
     expect(player.playWhenReady, false);
   });
 
+  nativeTest(
+    'Windows video awake vote follows play, buffering, pause, end and disposal',
+    (tester, player) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      List<bool> votes() => calls
+          .where((c) => c.method == 'setKeepScreenOn')
+          .map((c) => (c.arguments as Map)['on'] as bool)
+          .toList();
+      try {
+        await _createPlayer(tester, player);
+        expect(
+          votes(),
+          isEmpty,
+          reason: 'a prepared/preloaded video is not playing',
+        );
+        await player.play();
+        await tester.pump();
+        expect(votes(), [true]);
+        await _sendEvent({'playerId': 71, 'type': 'playing', 'value': false});
+        await _sendEvent({'playerId': 71, 'type': 'buffering', 'value': true});
+        await tester.pump();
+        expect(votes(), [true], reason: 'buffering retains playback intent');
+        await player.pause();
+        await tester.pump();
+        expect(votes(), [true, false]);
+        await player.play();
+        await tester.pump();
+        await _sendEvent({'playerId': 71, 'type': 'completed', 'value': true});
+        await tester.pump();
+        expect(votes(), [true, false, true, false]);
+        await _sendEvent({'playerId': 71, 'type': 'completed', 'value': false});
+        await tester.pump();
+        await player.dispose();
+        await tester.pump();
+        expect(votes(), [true, false, true, false, true, false]);
+      } finally {
+        await player.dispose();
+        await tester.pump();
+        debugDefaultTargetPlatformOverride = null;
+      }
+    },
+  );
+
+  nativeTest('Windows audio-only playback never requests display wakefulness', (
+    tester,
+    player,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    try {
+      await _createPlayer(tester, player);
+      await player.play();
+      await tester.pump();
+      await player.pause();
+      await tester.pump();
+      expect(calls.where((c) => c.method == 'setKeepScreenOn'), isEmpty);
+    } finally {
+      await player.dispose();
+      await tester.pump();
+      debugDefaultTargetPlatformOverride = null;
+    }
+  }, audioOnly: true);
+
+  nativeTest('Windows retiring one video preserves another active video vote', (
+    tester,
+    player,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    final second = NativePlayer();
+    try {
+      await _createPlayer(tester, player);
+      await player.play();
+      await tester.pump();
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(_methods, (call) async {
+        calls.add(call);
+        return call.method == 'create' ? {'playerId': 72} : null;
+      });
+      final creation = second.create('https://example.invalid/next.mp4', '');
+      await tester.pump();
+      await _sendEvent({'playerId': 72, 'type': 'created', 'value': 10});
+      await tester.pump();
+      await creation;
+      await second.play();
+      await tester.pump();
+      await player.dispose();
+      await tester.pump();
+      List<bool> votes() => calls
+          .where((c) => c.method == 'setKeepScreenOn')
+          .map((c) => (c.arguments as Map)['on'] as bool)
+          .toList();
+      expect(votes(), [true]);
+      await second.pause();
+      await tester.pump();
+      expect(votes(), [true, false]);
+    } finally {
+      await second.dispose();
+      await player.dispose();
+      await tester.pump();
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
   for (final paused in [false, true]) {
     nativeTest(
       'buffering survives backgrounding only when playback is requested (paused: $paused)',
@@ -599,6 +731,166 @@ void main() {
       },
     );
   }
+  nativeTest('recovery override and native error snapshot survive the bridge', (
+    tester,
+    player,
+  ) async {
+    player.decoderOverride = 'software';
+    await _createPlayer(tester, player);
+    expect(
+      calls.firstWhere((c) => c.method == 'create').arguments,
+      containsPair('decoderOverride', 'software'),
+    );
+    await _sendEvent({'playerId': 71, 'type': 'position', 'value': 7000});
+    await _sendEvent({
+      'playerId': 71,
+      'type': 'error',
+      'value': {
+        'message': 'Playback failed',
+        'errorCode': 4003,
+        'httpStatusCode': 206,
+        'positionMs': 24377,
+        'playWhenReady': false,
+        'playbackRate': 1.75,
+        'volume': 0.37,
+        'videoDecoderName': 'c2.mtk.hevc.decoder.hevc',
+        'isVideoDecoderError': true,
+        'decoder': {
+          'name': 'c2.mtk.hevc.decoder.hevc',
+          'isRecoverable': true,
+          'isTransient': false,
+          'codecErrorCode': 1100,
+          'diagnosticInfo':
+              'vendor failure https://cdn.invalid/video?key=secret',
+        },
+      },
+    });
+    await tester.pump();
+    final error = player.lastError! as NativePlaybackException;
+    expect(error.positionMs, 24377);
+    expect(player.position, const Duration(seconds: 7));
+    expect(error.playWhenReady, isFalse);
+    expect(error.playbackRate, 1.75);
+    expect(error.volume, 0.37);
+    expect(error.videoDecoderName, 'c2.mtk.hevc.decoder.hevc');
+    expect(error.isVideoDecoderError, isTrue);
+    final log = AppLog.instance.entries
+        .lastWhere((e) => e.tag == 'player-decoder')
+        .message;
+    expect(log, contains('"isRecoverable":true'));
+    expect(log, contains('"isTransient":false'));
+    expect(log, contains('"codecErrorCode":1100'));
+    expect(log, isNot(contains('cdn.invalid')));
+    expect(log, isNot(contains('key=secret')));
+  });
+
+  nativeTest(
+    'decoder release and surface events remain logged after owner retirement',
+    (tester, player) async {
+      await _createPlayer(tester, player);
+      await player.dispose();
+      final offset = AppLog.instance.entries.length;
+      await _sendEvent({
+        'playerId': 71,
+        'type': 'decoderReleased',
+        'value': {
+          'name': 'c2.mtk.hevc.decoder.hevc',
+          'reason': 'player_dispose',
+          'nativeTimestampMs': 1796453798000,
+          'elapsedRealtimeMs': 123456,
+        },
+      });
+      await _sendEvent({
+        'playerId': 71,
+        'type': 'surface',
+        'value': {
+          'phase': 'destroyed',
+          'reason': 'player_dispose',
+          'surfaceId': '1234',
+          'generation': 8,
+          'requestedGeneration': 7,
+          'nativeTimestampMs': 1796453798001,
+        },
+      });
+      await tester.pump();
+      final logs = AppLog.instance.entries
+          .skip(offset)
+          .where((e) => e.tag == 'player-decoder')
+          .toList();
+      expect(logs, hasLength(2));
+      expect(logs.first.message, contains('"phase":"released"'));
+      expect(logs.first.message, contains('"reason":"player_dispose"'));
+      expect(logs.first.message, contains('1796453798000'));
+      expect(logs.last.message, contains('"phase":"destroyed"'));
+      expect(logs.last.message, contains('"surfaceId":"1234"'));
+      expect(logs.last.message, contains('"generation":8'));
+      expect(logs.last.message, contains('"requestedGeneration":7'));
+    },
+  );
+
+  nativeTest('audio logs preserve native causes and frames while hiding media URLs', (
+    tester,
+    player,
+  ) async {
+    AppLog.instance.clear();
+    AudioPreferences.instance.rateEngine.value = AudioRateEngine.wsola;
+    await _createPlayer(tester, player);
+    // The failure belongs to the engine chosen when this player was created.
+    AudioPreferences.instance.rateEngine.value = AudioRateEngine.builtIn;
+    await _sendEvent({'playerId': 71, 'type': 'position', 'value': 606148});
+    await _sendEvent({'playerId': 71, 'type': 'duration', 'value': 607608});
+    await _sendEvent({
+      'playerId': 71,
+      'type': 'error',
+      'value': {
+        'message': 'Playback failed',
+        'errorCode': 1004,
+        'httpStatusCode': 206,
+        'exceptionChain': [
+          {
+            'type': 'androidx.media3.exoplayer.ExoPlaybackException',
+            'message': 'Unexpected runtime error',
+            'stackTrace':
+                'at androidx.media3.exoplayer.ExoPlayerImplInternal.handleMessage(ExoPlayerImplInternal.java:600)',
+          },
+          {
+            'type': 'java.lang.IllegalStateException',
+            'message':
+                'SpeechTempo nativeProcess failed https://cdn.invalid/audio?sign=secret',
+            'stackTrace':
+                'at com.fqapp.fqapp.SpeechTempoProcessor.drain(SpeechTempoProcessor.kt:180)',
+          },
+        ],
+      },
+    });
+    await tester.pump();
+    final log = AppLog.instance.entries
+        .singleWhere(
+          (entry) =>
+              entry.tag == 'audio' &&
+              entry.message.contains('event=native_failed'),
+        )
+        .message;
+    expect(log, contains('native=1004 http=206 rate_engine=wsola'));
+    expect(log, contains('position_ms=606148 duration_ms=607608'));
+    expect(
+      log,
+      contains(
+        'java.lang.IllegalStateException: SpeechTempo nativeProcess failed',
+      ),
+    );
+    expect(log, contains('Caused by:'));
+    expect(
+      log,
+      contains('SpeechTempoProcessor.drain(SpeechTempoProcessor.kt:180)'),
+    );
+    expect(log, isNot(contains('cdn.invalid')));
+    expect(log, isNot(contains('sign=secret')));
+    expect(
+      (player.lastError! as NativePlaybackException).message,
+      'Playback failed',
+    );
+  }, audioOnly: true);
   nativeTest(
     'textureChanged updates the texture id for soft-decoder fallback',
     (tester, player) async {
@@ -608,7 +900,6 @@ void main() {
       await tester.pump();
       expect(await creation, 9);
       expect(player.textureId, 9);
-      expect(player.surface, isA<TexturePlayerSurface>());
       final seen = <int>[];
       final sub = player.textureIdStream.listen(seen.add);
       await _sendEvent({'playerId': 71, 'type': 'textureChanged', 'value': 12});
@@ -678,6 +969,55 @@ void main() {
       expect(player.textureId, 12);
     },
   );
+
+  // issue #129 / #170：变速引擎只对听书（纯音频）播放器下发，否则原生侧会让
+  // 视频也走 AudioTrack 变速；默认内建 Sonic（1.0.121 的行为）。
+  testWidgets('audio players request the built-in rate engine on create', (
+    tester,
+  ) async {
+    AudioPreferences.instance.resetForTest();
+    final player = NativePlayer(audioOnly: true);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_eventMethods, (_) async => null);
+    messenger.setMockMethodCallHandler(_methods, (call) async {
+      calls.add(call);
+      return call.method == 'create' ? {'playerId': 71} : null;
+    });
+    try {
+      final creation = player.create('https://example.invalid/listen.mp3', '');
+      await tester.pump();
+      await _sendEvent({'playerId': 71, 'type': 'created', 'value': 9});
+      await tester.pump();
+      expect(await creation, 9);
+      final arguments =
+          calls.firstWhere((call) => call.method == 'create').arguments
+              as Map<Object?, Object?>;
+      expect(arguments['audioOnly'], true);
+      expect(arguments['audioRateEngine'], 'builtIn');
+    } finally {
+      await player.dispose();
+      await tester.pump();
+      await messenger.handlePlatformMessage(_eventMethods.name, null, (_) {});
+      await tester.pump(const Duration(seconds: 31));
+      messenger.setMockMethodCallHandler(_methods, null);
+      messenger.setMockMethodCallHandler(_eventMethods, null);
+      AudioPreferences.instance.resetForTest();
+    }
+  });
+
+  // 视频播放器不带这两个键：老客户端的 create 参数与视频变速行为都不变。
+  nativeTest('video players never send the audio rate engine', (
+    tester,
+    player,
+  ) async {
+    await _createPlayer(tester, player);
+    final arguments =
+        calls.firstWhere((call) => call.method == 'create').arguments
+            as Map<Object?, Object?>;
+    expect(arguments.containsKey('audioOnly'), false);
+    expect(arguments.containsKey('audioRateEngine'), false);
+  });
 }
 
 Future<void> _createPlayer(WidgetTester tester, NativePlayer player) async {
@@ -689,9 +1029,10 @@ Future<void> _createPlayer(WidgetTester tester, NativePlayer player) async {
   await creation;
 }
 
-Widget _playerApp(NativePlayer player) => MaterialApp(
+Widget _playerApp(NativePlayer player, {bool enabled = true}) => MaterialApp(
   home: VideoPlayerChrome(
     player: player,
+    enabled: enabled,
     episodes: [Chapter(itemId: '1', title: '第一集', volumeName: '')],
     currentIndex: 0,
     duration: player.duration,

@@ -4,8 +4,39 @@ import 'package:flutter/foundation.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'encrypted_hive.dart';
+import '../models/shelf_identity.dart';
+import '../models/shuqi_book.dart';
+import 'pending_local_marks_store.dart';
+import 'reader_bookmark_store.dart';
 import 'reader_underline_store.dart';
+import 'startup_failure.dart';
+
+part 'history_trim.dart';
+
+/// Source is part of a history identity. Existing records without one are
+/// Fanqie records, so defaulting here keeps old data compatible.
+String historySource(Map<String, dynamic> entry) =>
+    ShelfIdentity.normalizeSource(
+      entry['source']?.toString() ?? ShelfIdentity.fanqie,
+    );
+
+/// Rebuilds the physical Hive key from a portable content ID.
+///
+/// Fanqie books keep their historical bare key. Audio and manga retain their
+/// kind scope, while Shuqi books use a source prefix to avoid colliding with a
+/// Fanqie book that has the same numeric ID.
+String historyStorageKeyFor(
+  String contentId,
+  String kind, {
+  String source = ShelfIdentity.fanqie,
+}) {
+  if (kind == 'audio' || kind == 'manga') return '$kind:$contentId';
+  if (ShelfIdentity.normalizeSource(source) == shuqiSourceId &&
+      kind == 'book') {
+    return 'shuqi:$contentId';
+  }
+  return contentId;
+}
 
 abstract interface class ReaderStore {
   Future<Map<String, dynamic>?> historyEntry(String id);
@@ -109,6 +140,20 @@ class LibraryStore implements ReaderStore {
   late Box<dynamic> _watchedBox;
   Future<void> _writes = Future<void>.value();
 
+  /// Non-imported history records, or null when a bulk write left the count
+  /// unknown and the next trim check must recount. Imported records are
+  /// exempt from the 50-entry trim, so the box length alone cannot tell
+  /// whether local history is over the trim threshold.
+  int? _localHistoryCount;
+
+  // A missing record in a configured device profile becomes a cloud deletion.
+  bool keepHistoryForSync = false;
+
+  /// Full snapshot builds, so the regression test can assert that adding a
+  /// record while imported history keeps the box above 100 does not rebuild.
+  @visibleForTesting
+  int historySnapshotBuilds = 0;
+
   Future<void> _serialize(Future<void> Function() action) {
     final write = _writes.then<void>((_) => action());
     // Return a failure to its caller without poisoning subsequent mutations.
@@ -125,18 +170,33 @@ class LibraryStore implements ReaderStore {
 
   /// Hive-backed notifications for retained tabs. Visible pages update after
   /// writes; hidden pages defer their snapshots until the next visit.
-  bool get isInitialized => EncryptedHive.isBoxOpen(Hive, _histBoxName);
+  bool get isInitialized => Hive.isBoxOpen(_histBoxName);
   ValueListenable<Box<dynamic>> get historyListenable => _histBox.listenable();
+  Stream<BoxEvent> get historyChanges => _histBox.watch();
+  ValueListenable<Box<dynamic>> get watchedListenable =>
+      _watchedBox.listenable();
   ValueListenable<Box<dynamic>> get readTimeListenable =>
       _readTimeBox.listenable();
 
   Future<void> init() async {
     _writes = Future<void>.value();
-    _histBox = await EncryptedHive.openBox(Hive, _histBoxName);
-    _readTimeBox = await EncryptedHive.openBox(Hive, _readTimeBoxName);
-    _watchedBox = await EncryptedHive.openBox(Hive, _watchedBoxName);
+    _localHistoryCount = null;
+    _histBox = await StartupFailure.run(
+      StartupStage.history,
+      () => Hive.openBox(_histBoxName),
+    );
+    _readTimeBox = await StartupFailure.run(
+      StartupStage.readingStatistics,
+      () => Hive.openBox(_readTimeBoxName),
+    );
+    _watchedBox = await StartupFailure.run(
+      StartupStage.watchedEpisodes,
+      () => Hive.openBox(_watchedBoxName),
+    );
     // Hive has a directory now, so optional boxes may be opened too.
     ReaderUnderlineStore.hiveReady = true;
+    ReaderBookmarkStore.hiveReady = true;
+    PendingLocalMarksStore.hiveReady = true;
     await _migrateFromSp();
     // Copy typed legacy media before a novel can reuse its original key.
     // The originals remain available if a write fails or migration is retried.
@@ -151,7 +211,7 @@ class LibraryStore implements ReaderStore {
     }
     // Upgrade path: bound records written before retention existed, and enforce
     // the identity cap on an already oversized box.
-    await _sweepReadTime();
+    await StartupFailure.run(StartupStage.readingStatistics, _sweepReadTime);
   }
 
   /// Prunes every over-limit read-time record at startup and enforces the
@@ -219,7 +279,10 @@ class LibraryStore implements ReaderStore {
   }
 
   Future<void> _migrateFromSp() async {
-    final sp = await SharedPreferences.getInstance();
+    final sp = await StartupFailure.run(
+      StartupStage.sharedPreferences,
+      SharedPreferences.getInstance,
+    );
 
     // Retry incomplete migrations without overwriting newer Hive records.
     final history = sp.get('hist');
@@ -276,7 +339,9 @@ class LibraryStore implements ReaderStore {
   }
 
   List<Map<String, dynamic>> historySnapshot() {
-    final byIdentity = <(String, String), Map<String, dynamic>>{};
+    if (!isInitialized) return const [];
+    historySnapshotBuilds++;
+    final byIdentity = <(String, String, String), Map<String, dynamic>>{};
     for (final key in _histBox.keys) {
       final record = _historyRecord(_histBox.get(key), id: key.toString());
       if (record == null) continue;
@@ -303,6 +368,65 @@ class LibraryStore implements ReaderStore {
   }
 
   Future<List<Map<String, dynamic>>> history() async => historySnapshot();
+
+  /// Sync applies only if the caller's captured local data is still current.
+  /// The normal write queue prevents a playback save interleaving this batch.
+  Future<bool> applySyncedRecords({
+    required List<Map<String, dynamic>> history,
+    required Map<String, Map<String, int>> watched,
+    required bool Function(
+      List<Map<String, dynamic>>,
+      Map<String, Map<String, int>>,
+    )
+    acceptsCurrent,
+  }) => _serializeResult(() async {
+    final oldWatched = {
+      for (final key in _watchedBox.keys)
+        key.toString(): _watchedRecord(_watchedBox.get(key)),
+    };
+    if (!acceptsCurrent(historySnapshot(), oldWatched)) return false;
+    final oldKeys = <dynamic>[];
+    for (final key in _histBox.keys) {
+      final record = _historyRecord(_histBox.get(key), id: key.toString());
+      if (record != null) {
+        final (source, _, contentId) = _historyIdentity(record);
+        if (source == ShelfIdentity.fanqie && !contentId.startsWith('local_')) {
+          oldKeys.add(key);
+        }
+      }
+    }
+    final writes = <String, dynamic>{};
+    // Reserve novel identities first; colliding media keep a scoped key.
+    final ordered = [...history]
+      ..sort(
+        (a, b) => (a['kind'] == 'book' ? 0 : 1).compareTo(
+          b['kind'] == 'book' ? 0 : 1,
+        ),
+      );
+    for (final entry in ordered) {
+      if (historySource(entry) != ShelfIdentity.fanqie) continue;
+      final kind = entry['kind'] as String, id = entry['id'] as String;
+      var key = kind == 'audio' || kind == 'manga' ? '$kind:$id' : id;
+      if (writes.containsKey(key)) key = '$kind:$id';
+      writes[key] = {...entry, 'id': key, if (key != id) 'contentId': id};
+    }
+    _localHistoryCount = null;
+    if (writes.isNotEmpty) await _histBox.putAll(writes);
+    await _histBox.deleteAll(oldKeys.where((k) => !writes.containsKey(k)));
+    final watchedWrites = {
+      for (final e in watched.entries)
+        if (!e.key.startsWith('local_')) e.key: e.value,
+    };
+    if (watchedWrites.isNotEmpty) await _watchedBox.putAll(watchedWrites);
+    await _watchedBox.deleteAll(
+      oldWatched.keys.where(
+        (k) => !k.startsWith('local_') && !watchedWrites.containsKey(k),
+      ),
+    );
+    await _histBox.flush();
+    await _watchedBox.flush();
+    return true;
+  });
 
   /// Queue the snapshot behind saves already submitted to the store.
   Future<
@@ -335,22 +459,27 @@ class LibraryStore implements ReaderStore {
       var addedHistory = 0;
       for (final entry in history) {
         final kind = entry['kind'] as String;
-        final id = entry['id'] as String;
-        final scoped = kind == 'audio' || kind == 'manga';
-        final key = scoped ? '$kind:$id' : id;
+        final contentId = (entry['contentId'] ?? entry['id']).toString();
+        final source = historySource(entry);
+        final identity = (source, kind, contentId);
+        final key = historyStorageKeyFor(contentId, kind, source: source);
         // Bare video/book keys may also be occupied by another kind. Do not
         // overwrite it or invoke legacy statistics migration during restore.
-        if (identities.contains((kind, id)) || _histBox.containsKey(key)) {
+        if (identities.contains(identity) || _histBox.containsKey(key)) {
           continue;
         }
         await _histBox.put(key, {
           ...entry,
           'id': key,
-          if (scoped) 'contentId': id,
+          'source': source,
+          if (key != contentId) 'contentId': contentId,
+          if (source == shuqiSourceId && kind == 'book')
+            if (entry['bookId'] != null) 'bookId': key,
         });
-        identities.add((kind, id));
+        identities.add(identity);
         addedHistory++;
       }
+      _localHistoryCount = null;
       var addedEpisodes = 0;
       for (final entry in watched.entries) {
         final current = _watchedRecord(_watchedBox.get(entry.key));
@@ -435,6 +564,7 @@ class LibraryStore implements ReaderStore {
         await _histBox.put(id, clean);
         changed++;
       }
+      _localHistoryCount = null;
       await _histBox.flush();
       return changed;
     });
@@ -466,6 +596,7 @@ class LibraryStore implements ReaderStore {
     final originalId = record['contentId']?.toString() ?? id;
     final previous = _historyRecord(_histBox.get(originalId), id: originalId);
     if (previous != null &&
+        historySource(previous) == historySource(record) &&
         (record['contentId'] != null || previous['kind'] != record['kind'])) {
       await _preserveLegacyMediaInWrite(previous);
     }
@@ -475,47 +606,8 @@ class LibraryStore implements ReaderStore {
       record['fanqieImported'] = true;
     }
     await _histBox.put(id, record);
-
-    // Trim history to 50 entries once it grows past 100 (leaves headroom so
-    // we don't prune on every single write).
-    if (_histBox.length > 100) {
-      // Legacy backups must not make fifty books look like a hundred books.
-      final retained = historySnapshot().take(50).map(_historyIdentity).toSet()
-        // Never trim the record this write just inserted, even without a time.
-        ..add(_historyIdentity(record));
-      final oldestKeys = <dynamic>[];
-      for (final key in _histBox.keys) {
-        final record = _historyRecord(_histBox.get(key), id: key.toString());
-        if (record == null ||
-            (record['fanqieImported'] != true &&
-                !retained.contains(_historyIdentity(record)))) {
-          oldestKeys.add(key);
-        }
-      }
-      // Imported records are exempt from the 50-entry trim above, so a
-      // bulk import is not wiped by the next local write. They still get
-      // their own bound: past the cap, drop the oldest imported records.
-      if (_histBox.length > _importedHistoryCap) {
-        final imported = <MapEntry<dynamic, Map<String, dynamic>>>[];
-        for (final key in _histBox.keys) {
-          final record = _historyRecord(_histBox.get(key), id: key.toString());
-          if (record != null && record['fanqieImported'] == true) {
-            imported.add(MapEntry(key, record));
-          }
-        }
-        if (imported.length > _importedHistoryCap) {
-          imported.sort(
-            (a, b) => _historyTime(a.value).compareTo(_historyTime(b.value)),
-          );
-          for (final entry
-              in imported.take(imported.length - _importedHistoryCap)) {
-            // Never trim the record this write just inserted.
-            if (entry.key != id) oldestKeys.add(entry.key);
-          }
-        }
-      }
-      await _histBox.deleteAll(oldestKeys);
-    }
+    _noteHistoryWrite(existing, record);
+    if (!keepHistoryForSync) await _trimHistory(id, record);
   }
 
   @override
@@ -585,30 +677,44 @@ class LibraryStore implements ReaderStore {
   /// 删除单条观看记录（最近页的编辑/删除，官方 `w0.I0()` 调删除接口后
   /// 本地也要去掉）。返回是否真的删掉了一条。
   ///
-  /// 只按 **contentId/kind** 精确匹配，不碰其它记录——工单要求「保护未选中
-  /// 的历史记录」。
-  Future<bool> removeHistoryEntry(String contentId, String kind) async {
+  /// 只按 **source/contentId/kind** 精确匹配，不碰其它记录——工单要求
+  /// 「保护未选中的历史记录」。
+  Future<bool> removeHistoryEntry(
+    String contentId,
+    String kind, {
+    String source = ShelfIdentity.fanqie,
+  }) async {
     if (contentId.isEmpty) return false;
+    final normalizedSource = ShelfIdentity.normalizeSource(source);
     return _serializeResult(() async {
       final keys = <dynamic>[];
       for (final key in _histBox.keys) {
         final record = _historyRecord(_histBox.get(key), id: key.toString());
         if (record == null) continue;
-        if (_historyIdentity(record) == (kind, contentId)) keys.add(key);
+        if (_historyIdentity(record) == (normalizedSource, kind, contentId)) {
+          keys.add(key);
+        }
       }
       if (keys.isEmpty) return false;
       await _histBox.deleteAll(keys);
+      _localHistoryCount = null;
       return true;
     });
   }
 
   /// 批量删除（编辑模式的「删除」）。返回删除条数。
   Future<int> removeHistoryEntries(
-    Iterable<({String contentId, String kind})> targets,
+    Iterable<({String contentId, String kind, String source})> targets,
   ) async {
     final wanted = targets
         .where((target) => target.contentId.isNotEmpty)
-        .map((target) => (target.kind, target.contentId))
+        .map(
+          (target) => (
+            ShelfIdentity.normalizeSource(target.source),
+            target.kind,
+            target.contentId,
+          ),
+        )
         .toSet();
     if (wanted.isEmpty) return 0;
     return _serializeResult(() async {
@@ -620,6 +726,7 @@ class LibraryStore implements ReaderStore {
       }
       if (keys.isEmpty) return 0;
       await _histBox.deleteAll(keys);
+      _localHistoryCount = null;
       return keys.length;
     });
   }
@@ -631,6 +738,7 @@ class LibraryStore implements ReaderStore {
       final preferences = await SharedPreferences.getInstance();
       await _removeLegacySource(preferences, 'hist');
       await _histBox.clear();
+      _localHistoryCount = null;
       // 已看集也来自观看历史：清历史必须一并清掉，「删除历史」不能在
       // 选集面板里留下已看标记。
       await _watchedBox.clear();
@@ -650,6 +758,7 @@ class LibraryStore implements ReaderStore {
       await _removeLegacySource(preferences, 'hist');
       await _removeLegacySource(preferences, 'read_time_map');
       await _histBox.clear();
+      _localHistoryCount = null;
       await _readTimeBox.clear();
       await _watchedBox.clear();
     });
@@ -670,6 +779,7 @@ class LibraryStore implements ReaderStore {
   }
 
   Map<String, Map<String, double>> readTimeSnapshot() {
+    if (!isInitialized) return const {};
     final out = <String, Map<String, double>>{};
     for (final key in _readTimeBox.keys) {
       final days = _readTimeRecord(_readTimeBox.get(key));
@@ -750,6 +860,7 @@ class LibraryStore implements ReaderStore {
   /// The media kind recorded with each read-time identity, when known. Used by
   /// statistics to open read-time-only rows with the right content type.
   Map<String, String> readTimeKindSnapshot() {
+    if (!isInitialized) return const {};
     final out = <String, String>{};
     for (final key in _readTimeBox.keys) {
       final raw = _readTimeBox.get(key);
@@ -800,7 +911,10 @@ class LibraryStore implements ReaderStore {
     });
   }
 
-  static (String, String) _historyIdentity(Map<String, dynamic> record) => (
+  static (String, String, String) _historyIdentity(
+    Map<String, dynamic> record,
+  ) => (
+    historySource(record),
     record['kind']?.toString() ?? 'book',
     (record['contentId'] ?? record['id']).toString(),
   );
@@ -827,6 +941,7 @@ class LibraryStore implements ReaderStore {
     final id = record['id'] as String;
     if (!_histBox.containsKey(target)) {
       await _histBox.put(target, {...record, 'id': target, 'contentId': id});
+      _localHistoryCount = null;
     }
     final current = _readTimeBox.get(target);
     final previous = _legacyTimeAllocation(current);

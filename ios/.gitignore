@@ -19,11 +19,15 @@ Flutter/App.framework
 Flutter/Flutter.framework
 Flutter/Flutter.podspec
 Flutter/Generated.xcconfig
+# Flutter >= 3.22 的 pub get 还会额外生成这一份；官方模板漏了它。
+Flutter/Flutter-Generated.xcconfig
 Flutter/ephemeral/
 Flutter/app.flx
 Flutter/app.zip
 Flutter/flutter_assets/
 Flutter/flutter_export_environment.sh
+# 本地签名配置（含 DEVELOPMENT_TEAM），模板见 Flutter/Signing.xcconfig.example。
+Flutter/Signing.xcconfig
 ServiceDefinitions.json
 Runner/GeneratedPluginRegistrant.*
 
@@ -32,3 +36,9 @@ Runner/GeneratedPluginRegistrant.*
 !default.mode2v3
 !default.pbxuser
 !default.perspectivev3
+
+# Generated link inputs; the original archives live in prebuilt/core/.
+Frameworks/*.a
+Frameworks/*.xcframework
+Frameworks/iphoneos/
+Frameworks/iphonesimulator/

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:fqapp/models/media_item.dart';
+import 'package:fqapp/services/api_client.dart';
 import 'package:fqapp/services/drama_download_store.dart';
 import 'package:fqapp/services/drama_downloader.dart';
 import 'package:fqapp/services/episode_source_cache.dart';
@@ -18,29 +19,40 @@ class _FakeCdn {
 
   final List<int> content;
   final List<String> receivedRanges = [];
+
+  /// 非空时，这个路径只提供前 [_shortLength] 字节 —— 模拟「重取地址后拿到
+  /// 另一条更短的流」，用来触发续传越界（HTTP 416）。
+  int? _shortLength;
+
+  set shortLength(int? value) => _shortLength = value;
+
+  /// 非空时，响应体只发这么多字节且不声明长度（chunked）—— 模拟「下到
+  /// 一半流就没了」：客户端读到一个完整的短响应，于是按「下载不完整」重试。
+  int? truncateTo;
+
+  int get _total => _shortLength ?? content.length;
   late final HttpServer server;
-  bool stallFirstRequest = false;
-  HttpResponse? stalledResponse;
-  final firstRequest = Completer<void>();
 
   String get url => 'http://127.0.0.1:${server.port}/video.mp4';
 
   /// 恒 403 的路径：模拟过期的签名直链。
   String get staleUrl => 'http://127.0.0.1:${server.port}/stale';
+  int staleStatus = HttpStatus.forbidden;
+  int? firstStatus;
+  int requests = 0;
 
   Future<void> start() async {
     server = await HttpServer.bind('127.0.0.1', 0);
     server.listen((request) async {
-      if (!firstRequest.isCompleted) {
-        firstRequest.complete();
-        if (stallFirstRequest) {
-          stalledResponse = request.response;
-          return;
-        }
-      }
+      requests++;
       // /stale 路径恒 403：模拟过期的签名直链。
       if (request.uri.path == '/stale') {
-        request.response.statusCode = 403;
+        request.response.statusCode = staleStatus;
+        await request.response.close();
+        return;
+      }
+      if (requests == 1 && firstStatus != null) {
+        request.response.statusCode = firstStatus!;
         await request.response.close();
         return;
       }
@@ -55,7 +67,7 @@ class _FakeCdn {
         }
       }
       receivedRanges.add(isRange ? '$start-' : 'full');
-      if (start >= content.length) {
+      if (start >= _total) {
         request.response.statusCode = 416;
         await request.response.close();
         return;
@@ -64,23 +76,27 @@ class _FakeCdn {
         request.response.statusCode = 206;
         request.response.headers.set(
           'content-range',
-          'bytes $start-${content.length - 1}/${content.length}',
+          'bytes $start-${_total - 1}/$_total',
         );
       } else {
         request.response.statusCode = 200;
       }
-      final slice = Uint8List.sublistView(Uint8List.fromList(content), start);
-      request.response.contentLength = slice.length;
-      request.response.add(slice);
+      final slice = Uint8List.sublistView(
+        Uint8List.fromList(content.sublist(0, _total)),
+        start,
+      );
+      final limit = truncateTo;
+      final body = limit != null && limit < slice.length
+          ? Uint8List.sublistView(slice, 0, limit)
+          : slice;
+      if (identical(body, slice)) request.response.contentLength = slice.length;
+      request.response.add(body);
       await request.response.flush();
       await request.response.close();
     });
   }
 
-  Future<void> stop() async {
-    await stalledResponse?.close();
-    await server.close(force: true);
-  }
+  Future<void> stop() => server.close(force: true);
 }
 
 void main() {
@@ -136,23 +152,6 @@ void main() {
     }
     fail('下载队列没有在时限内收敛: ${downloader.value}');
   }
-
-  test('background pause aborts a stalled request and allows retry', () async {
-    cdn.stallFirstRequest = true;
-    final engine = buildDownloader(
-      resolve: (episode) async => EpisodeSource(cdn.url, 'abcd', const []),
-    );
-    final catalogue = drama(1);
-    await engine.enqueue(drama: catalogue, episodes: catalogue.episodes);
-    await cdn.firstRequest.future;
-    engine.pauseAll(reason: '应用已进入后台');
-    expect(await store.isDownloaded('ep0'), isFalse);
-    expect(engine.value.single.status, DramaDownloadStatus.paused);
-    engine.resume('ep0');
-    await settle(engine);
-    expect(engine.value.single.status, DramaDownloadStatus.completed);
-    expect(await store.isDownloaded('ep0'), isTrue);
-  });
 
   test('整集下载落盘并写入 store 记录（keyHex 随记录）', () async {
     final downloader = buildDownloader(
@@ -235,6 +234,81 @@ void main() {
     );
     await downloader.enqueue(drama: drama(1), episodes: drama(1).episodes);
     await settle(downloader);
+    expect(calls, 2);
+    expect(downloader.value.single.status, DramaDownloadStatus.completed);
+  });
+
+  test('HTTP 410 直链会刷新后完成', () async {
+    cdn.staleStatus = HttpStatus.gone;
+    var calls = 0;
+    final downloader = buildDownloader(
+      resolve: (episode) async =>
+          EpisodeSource(++calls == 1 ? cdn.staleUrl : cdn.url),
+    );
+    await downloader.enqueue(drama: drama(1), episodes: drama(1).episodes);
+    await settle(downloader);
+
+    expect(calls, 2);
+    expect(downloader.value.single.status, DramaDownloadStatus.completed);
+  });
+
+  test('刷新后仍失效会按原有次数终止', () async {
+    final downloader = buildDownloader(
+      resolve: (episode) async => EpisodeSource(cdn.staleUrl),
+    );
+    await downloader.enqueue(drama: drama(1), episodes: drama(1).episodes);
+    await settle(downloader);
+
+    expect(downloader.value.single.status, DramaDownloadStatus.failed);
+    expect(cdn.requests, 4);
+    expect(downloader.value.single.error, contains('403'));
+  });
+
+  test('CDN 404 会终止且不重试', () async {
+    cdn.firstStatus = HttpStatus.notFound;
+    final downloader = buildDownloader(
+      resolve: (episode) async => EpisodeSource(cdn.url),
+    );
+    await downloader.enqueue(drama: drama(1), episodes: drama(1).episodes);
+    await settle(downloader);
+
+    expect(downloader.value.single.status, DramaDownloadStatus.failed);
+    expect(cdn.requests, 1);
+  });
+
+  test('无效播放地址只取流一次', () async {
+    var calls = 0;
+    final downloader = buildDownloader(
+      resolve: (episode) async {
+        calls++;
+        return const EpisodeSource('');
+      },
+    );
+    await downloader.enqueue(drama: drama(1), episodes: drama(1).episodes);
+    await settle(downloader);
+
+    expect(downloader.value.single.status, DramaDownloadStatus.failed);
+    expect(calls, 1);
+    expect(cdn.requests, 0);
+  });
+
+  test('取流 HTTP 状态独立于展示文案决定是否重试', () async {
+    var calls = 0;
+    final downloader = buildDownloader(
+      resolve: (episode) async {
+        calls++;
+        if (calls == 1) {
+          throw const ApiException(
+            'HTTP 404',
+            statusCode: HttpStatus.serviceUnavailable,
+          );
+        }
+        return EpisodeSource(cdn.url);
+      },
+    );
+    await downloader.enqueue(drama: drama(1), episodes: drama(1).episodes);
+    await settle(downloader);
+
     expect(calls, 2);
     expect(downloader.value.single.status, DramaDownloadStatus.completed);
   });
@@ -386,6 +460,181 @@ void main() {
     final record = await store.episode('ep0');
     expect(record, isNotNull);
     expect(File(record!.filePath).existsSync(), isTrue);
+  });
+
+  test('手动重下已自动缓存的集，记录翻成用户所有（不会被滚动清理删掉）', () async {
+    // 自动缓存已经把这集下完了，记录上是 auto: true。用户在缓存面板里手动
+    // 再点一次这集时 enqueue 会因「已下载」短路——旧行为下记录原封不动，
+    // 播放页的滚动清理于是把这集当自动缓存删掉（文件是用户明确要留的）。
+    await store.saveEpisode(
+      CachedEpisode(
+        seriesId: 'series1',
+        itemId: 'ep0',
+        title: '第1集',
+        index: 0,
+        keyHex: 'abcd',
+        height: 720,
+        variantName: '720P',
+        bytes: 1024,
+        filePath: '${videoDir.path}${Platform.pathSeparator}ep0.mp4',
+        cachedAt: 111,
+        auto: true,
+      ),
+    );
+    var resolveCalls = 0;
+    final downloader = buildDownloader(
+      resolve: (episode) async {
+        resolveCalls++;
+        return EpisodeSource(cdn.url, 'abcd', const []);
+      },
+    );
+
+    await downloader.enqueue(drama: drama(1), episodes: drama(1).episodes);
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+
+    final record = await store.episode('ep0');
+    expect(record?.auto, isFalse, reason: '手动重下后清理不得再碰这一集');
+    expect(record?.bytes, 1024, reason: '文件已在，不重拉也不改写其他字段');
+    expect(record?.cachedAt, 111);
+    expect(resolveCalls, 0, reason: '已下载的集不该重新排队');
+    expect(downloader.value, isEmpty);
+  });
+
+  test('自动缓存排的任务把 auto 标记写到记录上', () async {
+    final downloader = buildDownloader(
+      resolve: (episode) async => EpisodeSource(cdn.url, 'abcd', const []),
+    );
+    await downloader.enqueue(
+      drama: drama(1),
+      episodes: drama(1).episodes,
+      auto: true,
+    );
+    await settle(downloader);
+
+    expect((await store.episode('ep0'))?.auto, isTrue);
+  });
+
+  test('画质上限：挑不超过上限的最高一档，没有更低的就用最低', () {
+    final source = EpisodeSource('https://example.invalid/a.mp4', '', [
+      const EpisodeVariant(
+        name: '1080P',
+        url: 'u1080',
+        keyHex: '',
+        height: 1080,
+        qualityHeight: 1080,
+      ),
+      const EpisodeVariant(
+        name: '720P',
+        url: 'u720',
+        keyHex: '',
+        height: 720,
+        qualityHeight: 720,
+      ),
+      const EpisodeVariant(
+        name: '480P',
+        url: 'u480',
+        keyHex: '',
+        height: 480,
+        qualityHeight: 480,
+      ),
+    ]);
+
+    // 不设上限 = 最高档（原来的行为）。
+    expect(DramaDownloader.pickVariant(source)?.name, '1080P');
+    // 720 上限：给 720，而不是 480。
+    expect(DramaDownloader.pickVariant(source, maxHeight: 720)?.name, '720P');
+    // 上限比最小档还低：退回最小档，不能因为挑不到就失败。
+    expect(DramaDownloader.pickVariant(source, maxHeight: 360)?.name, '480P');
+    // 上限高于所有档位：取最高。
+    expect(DramaDownloader.pickVariant(source, maxHeight: 2160)?.name, '1080P');
+
+    // 上游只给单流（没有 variants）时，任何上限都用主地址。
+    final flat = EpisodeSource('https://example.invalid/b.mp4');
+    expect(
+      DramaDownloader.pickVariant(flat, maxHeight: 480)?.url,
+      'https://example.invalid/b.mp4',
+    );
+  });
+
+  test('续传越界（HTTP 416）丢掉半成品重下，不会卡在失败', () async {
+    // 半成品 500 字节，但重取地址后这条流只有 100 字节：Range 起点越界。
+    final part = File('${videoDir.path}${Platform.pathSeparator}ep0.mp4.part')
+      ..writeAsBytesSync(List.filled(500, 7));
+    cdn.shortLength = 100;
+
+    final downloader = buildDownloader(
+      resolve: (episode) async => EpisodeSource(cdn.url, 'abcd', const []),
+    );
+    await downloader.enqueue(drama: drama(1), episodes: drama(1).episodes);
+    await settle(downloader);
+
+    final task = downloader.value.single;
+    expect(task.status, DramaDownloadStatus.completed, reason: '${task.error}');
+    expect(part.existsSync(), isFalse, reason: '越界的半成品要被丢掉');
+    final saved = File('${videoDir.path}${Platform.pathSeparator}ep0.mp4');
+    expect(saved.lengthSync(), 100);
+  });
+
+  test('续传越界丢掉半成品时，界面上的字节数跟着归零', () async {
+    // 第一次尝试下到一半断流（进度已发布为 500/1024），重取地址后拿到一条
+    // 更短的流（100 字节）→ Range 越界（416）→ 半成品被丢掉。这时快照里
+    // 还挂着旧字节数的话，重下期间进度条读到 100%，最后的硬失败还会带着
+    // 一个已经不存在的 received。
+    final part = File('${videoDir.path}${Platform.pathSeparator}ep0.mp4.part')
+      ..writeAsBytesSync(List.filled(500, 7));
+    cdn.truncateTo = 100;
+    var resolveCalls = 0;
+    final downloader = buildDownloader(
+      resolve: (episode) async {
+        resolveCalls++;
+        // 第二轮起换一条短流 → 416；第三轮直接抛错，让任务停在失败态。
+        if (resolveCalls >= 2) {
+          cdn.shortLength = 100;
+          cdn.truncateTo = null;
+        }
+        if (resolveCalls >= 3) throw const SocketException('连接被重置');
+        return EpisodeSource(cdn.url, 'abcd', const []);
+      },
+    );
+
+    await downloader.enqueue(drama: drama(1), episodes: drama(1).episodes);
+    await settle(downloader);
+
+    final task = downloader.value.single;
+    expect(task.status, DramaDownloadStatus.failed, reason: '${task.error}');
+    expect(part.existsSync(), isFalse, reason: '越界的半成品已被丢掉');
+    expect(task.received, 0, reason: '半成品没了，进度不能还挂着旧字节数');
+    expect(task.total, isNull);
+  });
+
+  test('取流偶发失败会自动重试，最终完成', () async {
+    var calls = 0;
+    final downloader = buildDownloader(
+      resolve: (episode) async {
+        calls++;
+        // 前两次抛网络错（CDN 抽风），第三次给正常地址。
+        if (calls <= 2) throw const SocketException('连接被重置');
+        return EpisodeSource(cdn.url, 'abcd', const []);
+      },
+    );
+    await downloader.enqueue(drama: drama(1), episodes: drama(1).episodes);
+    await settle(downloader);
+
+    expect(calls, 3, reason: '失败两次后第三次应成功');
+    expect(downloader.value.single.status, DramaDownloadStatus.completed);
+    expect(downloader.value.single.error, isNull);
+  });
+
+  test('重试用尽后标失败并把原因留在任务上', () async {
+    final downloader = buildDownloader(
+      resolve: (episode) async => throw const SocketException('连接被重置'),
+    );
+    await downloader.enqueue(drama: drama(1), episodes: drama(1).episodes);
+    await settle(downloader);
+
+    final task = downloader.value.single;
+    expect(task.status, DramaDownloadStatus.failed);
+    expect(task.error, contains('SocketException'));
   });
 
   test('删除整剧同样清掉该剧的 completed 任务', () async {

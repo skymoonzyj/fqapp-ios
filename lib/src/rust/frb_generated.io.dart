@@ -4,7 +4,6 @@
 // ignore_for_file: unused_import, unused_element, unnecessary_import, duplicate_ignore, invalid_use_of_internal_member, annotate_overrides, non_constant_identifier_names, curly_braces_in_flow_control_structures, prefer_const_literals_to_create_immutables, unused_field
 
 import 'api.dart';
-import 'api/media.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
@@ -26,12 +25,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool dco_decode_bool(dynamic raw);
 
   @protected
-  MediaSessionRef dco_decode_box_autoadd_media_session_ref(dynamic raw);
-
-  @protected
-  MediaSource dco_decode_box_autoadd_media_source(dynamic raw);
-
-  @protected
   BridgeResponse dco_decode_bridge_response(dynamic raw);
 
   @protected
@@ -44,25 +37,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
-  MediaError dco_decode_media_error(dynamic raw);
-
-  @protected
-  MediaSession dco_decode_media_session(dynamic raw);
-
-  @protected
-  MediaSessionRef dco_decode_media_session_ref(dynamic raw);
-
-  @protected
-  MediaSource dco_decode_media_source(dynamic raw);
-
-  @protected
-  Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
-
-  @protected
   int dco_decode_u_16(dynamic raw);
-
-  @protected
-  BigInt dco_decode_u_64(dynamic raw);
 
   @protected
   int dco_decode_u_8(dynamic raw);
@@ -77,14 +52,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
-  MediaSessionRef sse_decode_box_autoadd_media_session_ref(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  MediaSource sse_decode_box_autoadd_media_source(SseDeserializer deserializer);
-
-  @protected
   BridgeResponse sse_decode_bridge_response(SseDeserializer deserializer);
 
   @protected
@@ -97,25 +64,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
-  MediaError sse_decode_media_error(SseDeserializer deserializer);
-
-  @protected
-  MediaSession sse_decode_media_session(SseDeserializer deserializer);
-
-  @protected
-  MediaSessionRef sse_decode_media_session_ref(SseDeserializer deserializer);
-
-  @protected
-  MediaSource sse_decode_media_source(SseDeserializer deserializer);
-
-  @protected
-  Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
-
-  @protected
   int sse_decode_u_16(SseDeserializer deserializer);
-
-  @protected
-  BigInt sse_decode_u_64(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_8(SseDeserializer deserializer);
@@ -131,18 +80,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_box_autoadd_media_session_ref(
-    MediaSessionRef self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_media_source(
-    MediaSource self,
-    SseSerializer serializer,
-  );
 
   @protected
   void sse_encode_bridge_response(
@@ -163,31 +100,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_media_error(MediaError self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_media_session(MediaSession self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_media_session_ref(
-    MediaSessionRef self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_media_source(MediaSource self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_opt_list_prim_u_8_strict(
-    Uint8List? self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_u_16(int self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_u_64(BigInt self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_8(int self, SseSerializer serializer);

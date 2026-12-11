@@ -1,8 +1,7 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fqapp/models/book_comment.dart';
 import 'package:fqapp/models/chapter_ideas.dart';
@@ -50,7 +49,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() {
-    SharedPreferences.setMockInitialValues({'reader_page_mode': 'paged'});
+    setSingleChapterPrefs({'reader_page_mode': 'paged'});
     TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(
       AppLifecycleState.resumed,
     );
@@ -62,11 +61,12 @@ void main() {
   });
 
   testWidgets('chapter-end entry opens the ideas end bucket', (tester) async {
-    SharedPreferences.setMockInitialValues({'reader_page_mode': 'scroll'});
+    setSingleChapterPrefs({'reader_page_mode': 'scroll'});
     await tester.binding.setSurfaceSize(const Size(400, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final requested = <int>[];
-    await tester.pumpWidget(
+    await pumpReaderWidget(
+      tester,
       _app(
         text: '第一段。\n\n第二段。',
         ideasLoader: (itemId) async => ChapterIdeas.fromPayload(const {
@@ -85,13 +85,13 @@ void main() {
         },
       ),
     );
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
 
     final button = find.byKey(const ValueKey('reader-scroll-chapter-comments'));
     await tester.ensureVisible(button);
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
     await tester.tap(button);
-    await tester.pumpAndSettle();
+    await pumpReaderAndSettle(tester);
 
     // The 章末 entry must open the greatest paragraph key (the end bucket),
     // not the bucket with the most comments.

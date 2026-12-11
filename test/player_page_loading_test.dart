@@ -1,14 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart';
+import 'package:fqapp/services/player_preferences.dart';
+import 'package:fqapp/services/app_log.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/models/playlet_comment.dart';
 import 'package:fqapp/pages/player_page.dart';
 import 'package:fqapp/services/episode_source_cache.dart';
+import 'package:fqapp/services/api_client.dart';
 import 'package:fqapp/services/native_player.dart';
 import 'package:fqapp/services/player_load_diagnostics.dart';
 import 'package:fqapp/services/quality_memory.dart';
@@ -36,49 +40,343 @@ void main() {
         );
   });
 
-  testWidgets(
-    'cover stays above the mounted texture until first frame; timings split phases',
-    (tester) async {
-      final source = Completer<Map<String, dynamic>>();
-      final create = Completer<void>();
-      final session = _Session(
-        loader: (_) => source.future,
-        factory: () =>
-            ControlledNativePlayer(createGate: create, hasFirstFrame: false),
-      );
+  for (final playing in [true, false]) {
+    testWidgets(
+      'runtime 4003 restores native snapshot once (playing=$playing)',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        DecoderPreferenceCache.current = VideoDecoderPreference.hardware;
+        addTearDown(
+          () =>
+              DecoderPreferenceCache.current = VideoDecoderPreference.automatic,
+        );
+        final session = _Session();
+        await _mount(tester, session);
+        final old = session.players.single;
+        old.emitFirstFrame();
+        old.emitPosition(const Duration(seconds: 7));
+        if (!playing) await old.pause();
+        await _flush(tester);
+        old.errors.add(_runtimeFailure(playing: playing));
+        await _flush(tester);
+        expect(session.players, hasLength(2));
+        final fresh = session.players.last;
+        expect(old.disposed, isTrue);
+        expect(fresh.decoderOverride, 'software');
+        expect(fresh.createdStartMs, [24377]);
+        expect(fresh.rate, 1.75);
+        expect(fresh.calls, contains('volume:0.37'));
+        expect(fresh.playWhenReady, playing);
+        expect(DecoderPreferenceCache.current, VideoDecoderPreference.hardware);
+        expect(session.requests, ['1']);
+        expect(find.textContaining('硬解异常，已切换软件解码'), findsNothing);
+        // Queued callbacks from the retired owner cannot complete this recovery.
+        old.emitFirstFrame();
+        await _flush(tester);
+        expect(find.textContaining('硬解异常，已切换软件解码'), findsNothing);
+        fresh.emitFirstFrame();
+        await _flush(tester);
+        expect(find.textContaining('硬解异常，已切换软件解码'), findsOneWidget);
+        expect(session.samples.last.trigger, 'decoderRecovery');
+        fresh.errors.add(_runtimeFailure(playing: playing));
+        await _flush(tester);
+        expect(session.players, hasLength(2));
+        expect(find.text('播放中断（解码异常）'), findsOneWidget);
+        expect(find.textContaining('视频格式可能不受支持'), findsNothing);
+        expect(find.textContaining('诊断：播放中 · decoding'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 30));
+        expect(session.players, hasLength(2));
+        await tester.tap(find.text('重试'));
+        await tester.pump(const Duration(milliseconds: 350));
+        await _flush(tester);
+        expect(session.requests, ['1', '1']);
+        await _flush(tester);
+        final manual = session.players.last;
+        expect(session.players, hasLength(3));
+        expect(manual.decoderOverride, isNull);
+        manual.emitFirstFrame();
+        await _flush(tester);
+        manual.errors.add(_runtimeFailure(playing: playing));
+        await _flush(tester);
+        expect(session.players, hasLength(3));
+        expect(find.text('播放中断（解码异常）'), findsOneWidget);
+      },
+    );
+  }
+
+  for (final qualityChange in [false, true]) {
+    testWidgets(
+      'software recovery rate resets on normal reload (quality=$qualityChange)',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        final session = _Session(
+          shortSeries: true,
+          danmakuFetcher: (_) async => const PlayletCommentPage(),
+          loader: (episode) async => {
+            ..._source(episode.itemId),
+            'variants': [
+              {
+                'name': '720P',
+                'url': 'https://example.invalid/${episode.itemId}-720.mp4',
+                'key_hex': '',
+                'height': 720,
+              },
+            ],
+          },
+        );
+        await _mount(tester, session);
+        session.players.single.emitFirstFrame();
+        await _flush(tester);
+        session.players.single.errors.add(_runtimeFailure());
+        await _flush(tester);
+        final recovered = session.players.last;
+        recovered.emitFirstFrame();
+        await _flush(tester);
+        expect(recovered.rate, 1.75);
+        expect(await PlayerPreferences.loadPlaybackRate(), 1.25);
+        if (qualityChange) {
+          _chrome(tester).onQualitySelected!(
+            const EpisodeVariant(
+              name: '720P',
+              url: 'https://example.invalid/1-720.mp4',
+              keyHex: '',
+              height: 720,
+            ),
+          );
+        } else {
+          await _choose(tester, 1);
+        }
+        await _flush(tester);
+        await _flush(tester);
+        final normal = session.players.last;
+        expect(normal, isNot(same(recovered)));
+        expect(normal.decoderOverride, isNull);
+        normal.emitFirstFrame();
+        await _flush(tester);
+        expect(normal.rate, 1.25);
+        expect(_chrome(tester).restoredPlaybackRate, isNull);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  for (final (index, failure) in [
+    _runtimeFailure(code: 4001),
+    _runtimeFailure(video: false),
+    _runtimeFailure(decoder: 'c2.android.hevc.decoder'),
+    const NativePlaybackException('missing snapshot', errorCode: 4003),
+  ].indexed) {
+    testWidgets('ineligible runtime error does not recover: $index', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final session = _Session();
       await _mount(tester, session);
-      expect(find.byKey(const ValueKey('player-cover')), findsOneWidget);
-      expect(find.byType(Texture), findsNothing);
-      session.elapsed = const Duration(milliseconds: 120);
-      source.complete(_source('1'));
-      await _flush(tester);
-      session.elapsed = const Duration(milliseconds: 200);
-      create.complete();
-      await _flush(tester);
-      expect(find.byType(Texture), findsOneWidget);
-      expect(find.byKey(const ValueKey('player-cover')), findsOneWidget);
-      expect(session.samples, isEmpty);
-      final textureElement = find.byType(Texture).evaluate().single;
-      session.elapsed = const Duration(milliseconds: 300);
       session.players.single.emitFirstFrame();
       await _flush(tester);
-      expect(find.byKey(const ValueKey('player-cover')), findsNothing);
-      expect(find.byType(Texture).evaluate().single, same(textureElement));
-      final sample = session.samples.single;
-      expect(sample.stagesMs['address'], 120);
-      expect(sample.stagesMs['create'], 80);
-      expect(sample.playToFirstFrameMs, 100);
-      expect(sample.totalMs, 300);
-      expect(sample.outcome, 'firstFrame');
-      // Later buffering keeps the last video frame; no poster flash or new sample.
-      session.players.single.emitBuffering(true);
+      session.players.single.errors.add(failure);
+      await _flush(tester);
+      expect(session.players, hasLength(1));
+      expect(session.players.single.disposed, isTrue);
+      expect(find.textContaining('诊断：播放中 · decoding'), findsOneWidget);
+    });
+  }
+
+  testWidgets(
+    'no software decoder fails recovery explicitly without startup retries',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final session = _Session(factory: () => _NoSoftwarePlayer());
+      await _mount(tester, session);
       session.players.single.emitFirstFrame();
       await _flush(tester);
-      expect(find.byKey(const ValueKey('player-cover')), findsNothing);
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
-      expect(session.samples, hasLength(1));
+      session.players.single.errors.add(_runtimeFailure());
+      await _flush(tester);
+      expect(session.players, hasLength(2));
+      expect(session.players.last.decoderOverride, 'software');
+      expect(session.players.last.disposed, isTrue);
+      expect(find.text('解码器初始化失败'), findsOneWidget);
+      expect(find.textContaining('诊断：播放中 · decoding'), findsOneWidget);
+      expect(find.textContaining('硬解异常，已切换软件解码'), findsNothing);
+      expect(
+        AppLog.instance.entries.any(
+          (e) =>
+              e.tag == 'player-decoder' &&
+              e.message.contains('"outcome":"failed"'),
+        ),
+        isTrue,
+      );
+      await tester.pump(const Duration(seconds: 30));
+      expect(session.players, hasLength(2));
     },
   );
+
+  testWidgets(
+    'software recovery without a first frame times out without looping',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final session = _Session();
+      await _mount(tester, session);
+      session.players.single.emitFirstFrame();
+      await _flush(tester);
+      session.players.single.errors.add(_runtimeFailure());
+      await _flush(tester);
+      await tester.pump(const Duration(seconds: 16));
+      await _flush(tester);
+      expect(session.players, hasLength(2));
+      expect(find.text('加载超时'), findsOneWidget);
+      expect(find.textContaining('硬解异常，已切换软件解码'), findsNothing);
+    },
+  );
+
+  testWidgets('navigating away cancels a pending decoder recovery', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final release = Completer<void>();
+    var creations = 0;
+    final session = _Session(
+      factory: () => ControlledNativePlayer(
+        releaseGate: creations++ == 0 ? release : null,
+      ),
+    );
+    await _mount(tester, session);
+    session.players.single.emitFirstFrame();
+    await _flush(tester);
+    session.players.single.errors.add(_runtimeFailure());
+    await _flush(tester);
+    await tester.pumpWidget(const SizedBox.shrink());
+    release.complete();
+    await _flush(tester);
+    expect(session.players, hasLength(1));
+    expect(find.textContaining('硬解异常，已切换软件解码'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('software recovery waits for the speculative decoder release', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final warmRelease = Completer<void>();
+    var creations = 0;
+    final session = _Session(
+      factory: () => ControlledNativePlayer(
+        hasFirstFrame: false,
+        releaseGate: creations++ == 1 ? warmRelease : null,
+      ),
+    );
+    await _mount(tester, session);
+    final old = session.players.single;
+    old.emitFirstFrame();
+    old.emitPosition(const Duration(seconds: 100));
+    await _flush(tester);
+    expect(session.players, hasLength(2));
+    final warm = session.players.last;
+    old.errors.add(_runtimeFailure());
+    await _flush(tester);
+    expect(old.disposed, isTrue);
+    expect(warm.disposed, isTrue);
+    expect(session.players, hasLength(2));
+    warmRelease.complete();
+    await _flush(tester);
+    expect(warm.calls, contains('released'));
+    expect(session.players, hasLength(3));
+    expect(session.players.last.decoderOverride, 'software');
+    expect(session.players.last.createdStartMs, [24377]);
+  });
+
+  testWidgets('backend 500 retries wait and stop after two attempts', (
+    tester,
+  ) async {
+    final session = _Session(
+      loader: (_) async =>
+          throw const ApiException('backend failed', statusCode: 500),
+    );
+    await _mount(tester, session);
+    expect(session.requests, ['1']);
+    await tester.pump(const Duration(milliseconds: 250));
+    await _flush(tester);
+    expect(session.requests, ['1']);
+    await tester.pump(const Duration(milliseconds: 300));
+    await _flush(tester);
+    expect(session.requests, ['1', '1']);
+    await tester.pump(const Duration(milliseconds: 1000));
+    await _flush(tester);
+    expect(session.requests, ['1', '1']);
+    await tester.pump(const Duration(milliseconds: 600));
+    await _flush(tester);
+    expect(session.requests, ['1', '1', '1']);
+    await tester.pump(const Duration(seconds: 3));
+    await _flush(tester);
+    expect(session.requests, ['1', '1', '1']);
+    expect(find.text('播放服务暂时不可用'), findsOneWidget);
+  });
+
+  testWidgets('leaving the player cancels a delayed service retry', (
+    tester,
+  ) async {
+    final session = _Session(
+      loader: (_) async =>
+          throw const ApiException('backend failed', statusCode: 500),
+    );
+    await _mount(tester, session);
+    expect(session.requests, ['1']);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 3));
+    await _flush(tester);
+    expect(session.requests, ['1']);
+  });
+
+  testWidgets('no cover while the first frame is pending; timings split phases', (
+    tester,
+  ) async {
+    final source = Completer<Map<String, dynamic>>();
+    final create = Completer<void>();
+    final session = _Session(
+      loader: (_) => source.future,
+      factory: () =>
+          ControlledNativePlayer(createGate: create, hasFirstFrame: false),
+    );
+    await _mount(tester, session);
+    // 加载期只留黑底 + 加载圈：封面是竖图，铺进 16:9 盒里会被裁成一条。
+    expect(find.byKey(const ValueKey('player-cover')), findsNothing);
+    expect(find.byType(Texture), findsNothing);
+    session.elapsed = const Duration(milliseconds: 120);
+    source.complete(_source('1'));
+    await _flush(tester);
+    session.elapsed = const Duration(milliseconds: 200);
+    create.complete();
+    await _flush(tester);
+    expect(find.byType(Texture), findsOneWidget);
+    expect(find.byKey(const ValueKey('player-cover')), findsNothing);
+    expect(session.samples, isEmpty);
+    final textureElement = find.byType(Texture).evaluate().single;
+    session.elapsed = const Duration(milliseconds: 300);
+    session.players.single.emitFirstFrame();
+    await _flush(tester);
+    expect(find.byKey(const ValueKey('player-cover')), findsNothing);
+    expect(find.byType(Texture).evaluate().single, same(textureElement));
+    final sample = session.samples.single;
+    expect(sample.stagesMs['address'], 120);
+    expect(sample.stagesMs['create'], 80);
+    expect(sample.playToFirstFrameMs, 100);
+    expect(sample.totalMs, 300);
+    expect(sample.outcome, 'firstFrame');
+    // Later buffering keeps the last video frame; no poster flash or new sample.
+    session.players.single.emitBuffering(true);
+    session.players.single.emitFirstFrame();
+    await _flush(tester);
+    expect(find.byKey(const ValueKey('player-cover')), findsNothing);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(session.samples, hasLength(1));
+  });
 
   testWidgets('native failure logs phase and codes without exception text', (
     tester,
@@ -110,23 +408,23 @@ void main() {
   });
 
   testWidgets(
-    'a frame arriving during resume initialization waits behind the cover',
+    'a frame arriving during resume initialization waits behind the spinner',
     (tester) async {
-      final seek = Completer<void>();
+      final rate = Completer<void>();
       final session = _Session(
         store: ControlledReaderStore(entry: {'episodeId': '1', 'position': 45}),
         factory: () =>
-            ControlledNativePlayer(seekGate: seek, hasFirstFrame: false),
+            ControlledNativePlayer(rateGate: rate, hasFirstFrame: false),
       );
       await _mount(tester, session);
       expect(find.byType(Texture), findsOneWidget);
       session.elapsed = const Duration(milliseconds: 50);
       session.players.single.emitFirstFrame();
       await _flush(tester);
-      expect(find.byKey(const ValueKey('player-cover')), findsOneWidget);
+      expect(find.byKey(const ValueKey('player-cover')), findsNothing);
       expect(session.samples, isEmpty);
       session.elapsed = const Duration(milliseconds: 200);
-      seek.complete();
+      rate.complete();
       await _flush(tester);
       expect(find.byKey(const ValueKey('player-cover')), findsNothing);
       expect(session.players.single.position, const Duration(seconds: 45));
@@ -219,7 +517,7 @@ void main() {
       second.complete(_source('2'));
       await _flush(tester);
       expect(session.players, hasLength(2));
-      expect(find.byKey(const ValueKey('player-cover')), findsOneWidget);
+      expect(find.byKey(const ValueKey('player-cover')), findsNothing);
       session.players.last.emitFirstFrame();
       await _flush(tester);
       expect(session.samples.last.source, 'prefetchPending');
@@ -280,8 +578,9 @@ void main() {
           displayed ? 'firstFrame' : 'error',
         );
         expect(session.store.entry?['episodeId'], displayed ? '2' : '1');
-        expect(find.byType(CircularProgressIndicator), findsNothing);
-        await tester.tap(find.widgetWithText(OutlinedButton, '重试'));
+        final spinner = displayed ? findsNothing : findsOneWidget; // 静默重试中
+        expect(find.byType(CircularProgressIndicator), spinner);
+        if (displayed) await tester.tap(find.text('重试'));
         await tester.pump(const Duration(milliseconds: 350));
         await _flush(tester);
         expect(session.requests, ['1', '2', '2']);
@@ -292,7 +591,7 @@ void main() {
         session.players.last.emitFirstFrame();
         await _flush(tester);
         expect(session.samples.last.source, 'network');
-        expect(session.samples.last.trigger, 'retry');
+        expect(session.samples.last.trigger, displayed ? 'retry' : 'autoRetry');
         expect(session.players.last.isPlaying, true);
       },
     );
@@ -666,4 +965,35 @@ class _Session {
       },
     ),
   );
+}
+
+NativePlaybackException _runtimeFailure({
+  bool playing = true,
+  int code = 4003,
+  bool video = true,
+  String decoder = 'c2.mtk.hevc.decoder.hevc',
+}) => NativePlaybackException(
+  'hardware decoder failed',
+  errorCode: code,
+  httpStatusCode: 206,
+  positionMs: 24377,
+  playWhenReady: playing,
+  playbackRate: 1.75,
+  volume: 0.37,
+  videoDecoderName: decoder,
+  isVideoDecoderError: video,
+);
+
+class _NoSoftwarePlayer extends ControlledNativePlayer {
+  _NoSoftwarePlayer() : super(hasFirstFrame: false);
+  @override
+  Future<int> create(String cdnUrl, String keyHex, {int? startMs}) {
+    if (decoderOverride == 'software') {
+      throw const NativePlaybackException(
+        'no_available_software_decoder',
+        errorCode: 4001,
+      );
+    }
+    return super.create(cdnUrl, keyHex, startMs: startMs);
+  }
 }

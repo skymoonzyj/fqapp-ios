@@ -1,4 +1,4 @@
-param([string]$FlutterRoot = '', [switch]$SkipTests)
+param([string]$FlutterRoot = '', [switch]$SkipTests, [switch]$ApplySemanticsBackport)
 $ErrorActionPreference = 'Stop'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if (-not $FlutterRoot) {
@@ -25,16 +25,35 @@ if ($repoRoot -match '[^\x00-\x7f]') {
 $original = Get-Location
 try {
     Set-Location -LiteralPath $buildRoot
-    & (Join-Path $PSScriptRoot 'prepare_flutter_windows.ps1') -FlutterRoot $FlutterRoot
+    if ($ApplySemanticsBackport) {
+        & (Join-Path $PSScriptRoot 'prepare_flutter_windows.ps1') -FlutterRoot $FlutterRoot
+    }
     Invoke-Checked $flutter @('pub', 'get')
     Invoke-Checked $flutter @('analyze', '--no-pub')
     if (-not $SkipTests) {
-        Invoke-Checked $flutter @('test', '--no-pub', '--dart-define=FQAPP_FLUTTER_SEMANTICS_PATCH=true')
-        Invoke-Checked 'cargo' @('test', '--manifest-path', 'rust/Cargo.toml', '--locked', '--lib')
+        $testArgs = @('test', '--no-pub')
+        if ($ApplySemanticsBackport) { $testArgs += '--dart-define=FQAPP_FLUTTER_SEMANTICS_PATCH=true' }
+        Invoke-Checked $flutter $testArgs
+        & (Join-Path $PSScriptRoot 'run_rust_host_tests.ps1')
+        if ($LASTEXITCODE -ne 0) { throw 'Prebuilt core FFI tests failed' }
     }
-    Invoke-Checked $flutter @('build', 'windows', '--release', '--no-pub')
+    & (Join-Path $PSScriptRoot 'prepare_windows_media.ps1')
+    $buildChannel = if ($env:FQAPP_BUILD_CHANNEL) { $env:FQAPP_BUILD_CHANNEL } else { 'local' }
+    $buildSha = $env:FQAPP_BUILD_SHA
+    if (-not $buildSha -and (Get-Command git -ErrorAction SilentlyContinue)) {
+        try {
+            $resolvedSha = (& git -C $repoRoot rev-parse HEAD 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $resolvedSha) { $buildSha = $resolvedSha }
+        } catch {
+            $buildSha = ''
+        }
+    }
+    $buildArgs = @('build', 'windows', '--release', '--no-pub', "--dart-define=FQAPP_BUILD_CHANNEL=$buildChannel")
+    if ($buildSha) { $buildArgs += "--dart-define=FQAPP_BUILD_SHA=$buildSha" }
+    Invoke-Checked $flutter $buildArgs
     Invoke-Checked 'python' @('scripts/verify_windows_media.py')
-    Invoke-Checked (Join-Path $FlutterRoot 'bin\dart.bat') @('run', 'scripts/verify_windows_player.dart')
+    Invoke-Checked (Join-Path $FlutterRoot 'bin\dart.bat') @('compile', 'exe', 'scripts/verify_windows_player.dart', '-o', 'build/verify_windows_player.exe')
+    Invoke-Checked (Join-Path $buildRoot 'build/verify_windows_player.exe') @()
     if (-not $SkipTests) {
         $fixture = Join-Path $buildRoot 'build\validation\windows-player\encrypted.mp4'
         Invoke-Checked $flutter @('test', 'integration_test/windows_playback_test.dart', '-d', 'windows', '--no-pub', "--dart-define=FQAPP_TEST_MEDIA=$fixture")

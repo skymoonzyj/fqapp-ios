@@ -1,46 +1,72 @@
+import '../services/drama_feature_preferences.dart';
+import '../widgets/tablet_layout.dart';
+import '../widgets/desktop_chapter_sidebar.dart';
 import '../services/desktop_platform.dart';
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../models/book_comment.dart';
 import '../models/book_detail.dart';
-import '../models/chapter_summary.dart';
 import '../models/media_item.dart';
 import '../models/media_description.dart';
 import '../models/series_detail.dart';
+import '../models/shuqi_book.dart';
 import '../services/api_client.dart';
+import '../services/app_theme_style.dart';
 import '../services/audio_history.dart';
 import '../services/book_open_preferences.dart';
+import '../services/catalogue_order_preferences.dart';
 import '../services/chapter_cache_store.dart';
 import '../services/chapter_download.dart';
+import '../services/reader_chapter_order.dart';
 import '../services/connectivity_status.dart';
 import '../services/library_store.dart';
 import '../services/media_history_store.dart';
 import '../services/player_history.dart';
+import '../services/platform_capabilities.dart';
 import '../services/reader_history.dart';
 import '../services/shelf_store.dart';
 import '../services/user_facing_error.dart';
-import '../widgets/detail/detail_chapter_row.dart';
+import '../services/video_catalogue.dart';
+import '../widgets/app_ui/app_ui_scope.dart';
+import '../widgets/app_ui/content_anchor.dart';
+import '../widgets/detail/classic_detail_directory_section.dart';
+import '../widgets/detail/classic_detail_read_bar.dart';
+import '../widgets/detail/detail_archive.dart';
 import '../widgets/detail/detail_description.dart';
 import '../widgets/detail/detail_directory_sheet.dart';
+import '../widgets/detail/desktop_detail_directory.dart';
 import '../widgets/detail/detail_hero.dart';
 import '../widgets/detail/detail_id_row.dart';
-import '../widgets/detail/detail_read_bar.dart';
 import '../widgets/detail/detail_reviews.dart';
 import '../widgets/detail/detail_reviews_sheet.dart';
 import '../widgets/detail/detail_sections.dart';
+import '../widgets/detail/detail_states.dart';
+import '../widgets/detail/detail_style.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/home/home_media_card.dart';
+import '../widgets/home/home_shelf.dart';
 import '../widgets/media_card.dart';
+import '../widgets/missing_illustration_chapters.dart';
+import '../widgets/settings/settings_widgets.dart';
+import '../widgets/wenku/wenku_ui.dart';
 import 'audio_page.dart';
 import 'author_page.dart';
 import 'cached_book_reader.dart';
 import 'comic_reader_page.dart';
 import 'player_page.dart';
 import 'reader_page.dart';
+import 'shuqi_detail_page.dart';
+import 'ai_reading/settings/ai_book_settings_page.dart';
+
+part 'detail/detail_page_classic.dart';
+
+/// How many chapter rows the classic 目录 preview lists (current ±1).
+const _classicPreviewChapterCount = 3;
 
 /// Optional decorations for the detail page (currently the review block).
 /// Kept as one injected bundle so callers that already stub the detail and
@@ -56,27 +82,8 @@ class DetailExtras {
 
 typedef DetailExtrasLoader = Future<DetailExtras> Function(String bookId);
 
-/// Loads opening excerpts for the given chapter item ids in one request.
-///
-/// Note: 上游 `summary` 实际是正文开头，故按试读预览呈现 — 见
-/// .agents/notes/implemented/feature/2026-09-11-discovery-pages.md
-typedef ChapterPreviewLoader =
-    Future<ChapterSummary> Function(List<String> itemIds);
-
-/// How many chapter rows the detail preview block shows, and therefore how many
-/// excerpts it requests.
-const _previewChapterCount = 3;
-
-Future<DetailExtras> _defaultExtras(String bookId) async {
-  try {
-    return DetailExtras(
-      comments: await ApiClient.instance.bookComments(bookId),
-    );
-  } on Exception {
-    // Reviews are decoration; a failure must not affect the page.
-    return const DetailExtras();
-  }
-}
+Future<DetailExtras> _defaultExtras(String bookId) async =>
+    DetailExtras(comments: await ApiClient.instance.bookComments(bookId));
 
 class _Captured<T> {
   final T? value;
@@ -102,10 +109,6 @@ class DetailPage extends StatefulWidget {
   directoryLoader;
   final DetailExtrasLoader? extrasLoader;
 
-  /// Opening excerpts for the preview block's chapters. Injectable like the
-  /// rest; leaving it null for an offline caller disables the excerpts.
-  final ChapterPreviewLoader? previewLoader;
-
   /// Series detail (cast list) for short dramas and manju. Only consulted for
   /// video kinds; other content has no cast.
   final Future<SeriesDetail> Function(String seriesId)? seriesLoader;
@@ -128,7 +131,6 @@ class DetailPage extends StatefulWidget {
     this.detailLoader,
     this.directoryLoader,
     this.extrasLoader,
-    this.previewLoader,
     this.seriesLoader,
     this.readerStore,
     this.chapterCache,
@@ -152,23 +154,78 @@ class _DetailPageState extends State<DetailPage> {
   SeriesDetail _series = SeriesDetail.empty;
   BookCommentPage _comments = const BookCommentPage();
   bool _commentsLoadingMore = false;
-  ChapterSummary _chapterPreviews = ChapterSummary.empty;
   List<Chapter> _allChapters = [];
   final _scroll = ScrollController();
-  final _compactTitle = ValueNotifier(false);
   bool _loading = true;
-  String? _error;
+  String? _detailError;
+  String? _directoryError;
+  bool _directoryRetrying = false;
+  int _directoryRetryGeneration = 0;
+  String? _reviewsError;
   late final String _tab;
   int _loadGeneration = 0;
   int _openGeneration = 0;
   int _historyGeneration = 0;
   int? _resumeIndex;
+
+  /// When the saved place was recorded, for the resume row's muted `3 天前`.
+  int? _resumeTime;
   bool _opening = false;
   bool _autoOpened = false;
   ChapterDownload? _download;
 
   /// 目录联网失败时查到的本地整本缓存；非空即给出「从缓存阅读」入口。
   CachedBook? _cachedBook;
+
+  /// Inline catalogue state ported from upstream `DetailPage._directory`.
+  /// fqapp shows the whole catalogue on the page (the searchable sheet stays
+  /// one tap away) and persists the 正序/倒序 choice like upstream's
+  /// `readerPreferences.catalogueReversed`.
+  List<DetailVolumeGroup> _volumes = const [];
+  final Set<String> _expandedVolumes = {};
+  bool _catalogueReversed = false;
+  bool _catalogueOrderSaving = false;
+  Set<String> _cachedChapterIds = const {};
+
+  /// 简介 expand/collapse, owned here so the classic `DetailDescription` and the
+  /// archive `DetailArchiveSynopsis` share one value across a layout swap.
+  /// Reset only when a different synopsis actually arrives.
+  bool _synopsisExpanded = false;
+  String _synopsisOwner = '';
+
+  /// Keeps the visible content across 经典 ⇄ 档案: the two layouts are different
+  /// widget trees, so the ScrollPosition is recreated and would otherwise
+  /// restart at the top. The index resolver lets a row that the incoming
+  /// layout has not built yet be located instead of collapsed to its section.
+  late final _anchors = ContentAnchorKeeper(
+    _scroll,
+    indexOf: _anchorIndexOf,
+    visibleTopInset: _anchorTopInset,
+  );
+
+  /// The archive phone shell scrolls under the floating glass header, so its
+  /// content starts below [archiveChromeInset]; the classic shell has a real
+  /// AppBar above the body. Desktop shares one widget tree for both styles and
+  /// has no anchor keys.
+  double _anchorTopInset(BuildContext context, AppThemeStyle style) =>
+      style != AppThemeStyle.archive ? 0 : archiveChromeInset(context);
+
+  /// Data index of an anchored catalogue row, or null for section anchors.
+  int? _anchorIndexOf(String anchorId) {
+    const chapterPrefix = 'directory/chapter:';
+    if (anchorId.startsWith(chapterPrefix)) {
+      final id = anchorId.substring(chapterPrefix.length);
+      final index = _allChapters.indexWhere((chapter) => chapter.itemId == id);
+      return index < 0 ? null : index;
+    }
+    const volumePrefix = 'directory/volume:';
+    if (anchorId.startsWith(volumePrefix)) {
+      final key = anchorId.substring(volumePrefix.length);
+      final index = _volumes.indexWhere((volume) => volume.key == key);
+      return index < 0 ? null : index;
+    }
+    return null;
+  }
 
   bool get _supported => kindLabels.containsKey(widget.item.kind);
   bool get _isVideo => isVideoKind(widget.item.kind);
@@ -181,11 +238,45 @@ class _DetailPageState extends State<DetailPage> {
       : _isManga
       ? '话'
       : '章';
+
+  /// Archives header title per content kind; follows the kind labels (小说详情,
+  /// 短剧详情, etc.).
+  String get _pageTitle => '${kindLabels[widget.item.kind] ?? '小说'}详情';
+
+  /// Source label on the identity block: the fqapp catalogue is 番茄's, and
+  /// short dramas/manju/comics are not "小说".
+  String get _sourceLabel => '番茄${kindLabels[widget.item.kind] ?? '小说'}';
+
   String get _readLabel => switch (widget.item.kind) {
     'video' || 'manju' => _resumeIndex == null ? '开始观看' : '继续观看',
     'audio' => _resumeIndex == null ? '开始收听' : '继续收听',
     _ => _resumeIndex == null ? '开始阅读' : '继续阅读',
   };
+
+  /// The primary pill names what it will open, e.g. `继续阅读 · 第205章`;
+  /// without progress it keeps the plain CTA.
+  String get _readBarLabel {
+    final index = _resumeIndex;
+    if (index == null || _allChapters.isEmpty) return _readLabel;
+    final chapter = _allChapters[index.clamp(0, _allChapters.length - 1)];
+    if (_isVideo && !chapter.hasKnownIndex) return '$_readLabel · 当前视频';
+    return '$_readLabel · ${_chapterNumber(chapter.title)}';
+  }
+
+  /// `第205章 风起` → `第205章`; the mockup CTA carries the number only.
+  static String _chapterNumber(String title) {
+    final match = RegExp(
+      r'^第\s*[0-9０-９一二三四五六七八九十百千零两]+\s*[章节回集话]',
+    ).firstMatch(title.trim());
+    return match?.group(0)?.replaceAll(RegExp(r'\s+'), '') ?? title;
+  }
+
+  /// Opens the author's home; null when the payload carried no author id.
+  VoidCallback? get _openAuthorAction {
+    final author = _bookDetail?.author;
+    if (author == null || author.id.isEmpty) return null;
+    return () => _openAuthor(author.id, author.name);
+  }
 
   /// 是否已在本地书架。以 [ShelfStore] 为准，写入后由它的 listenable 触发重绘；
   /// 短剧/漫剧官方用的是「追剧」，这里统一沿用「加入书架」，与听书页和书架页
@@ -199,7 +290,27 @@ class _DetailPageState extends State<DetailPage> {
       ).showSnackBar(const SnackBar(content: Text('本地书架暂不可用，请重试')));
       return;
     }
-    final added = await ShelfStore.instance.toggle(widget.item);
+    final detail = _bookDetail;
+    // Persist the resolved metadata, without replacing the source or identity
+    // carried by the entry (notably series/episode ids for video results).
+    final item = detail == null
+        ? widget.item
+        : widget.item.copyWith(
+            title: detail.title.isNotEmpty ? detail.title : null,
+            author: detail.author.name.isNotEmpty ? detail.author.name : null,
+            cover: detail.cover.isNotEmpty ? detail.cover : null,
+            intro: detail.abstract.isNotEmpty ? detail.abstract : null,
+            categories: detail.tags.isNotEmpty
+                ? detail.tags
+                : detail.category.isNotEmpty
+                ? [detail.category]
+                : null,
+            creationStatus: detail.creationStatus >= 0
+                ? detail.creationStatus
+                : null,
+            wordNumber: detail.wordNumber > 0 ? detail.wordNumber : null,
+          );
+    final added = await ShelfStore.instance.toggle(item);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -212,8 +323,8 @@ class _DetailPageState extends State<DetailPage> {
   @override
   void initState() {
     super.initState();
+    DramaFeaturePreferences.instance.enabled.addListener(_onDramaChanged);
     _tab = _isVideo ? '短剧' : kindLabels[widget.item.kind] ?? '小说';
-    _scroll.addListener(_onScroll);
     // A whole-book download outlives this page: coming back re-attaches to the
     // same batch instead of starting a second one.
     final active = WholeBookDownload.active;
@@ -225,18 +336,41 @@ class _DetailPageState extends State<DetailPage> {
         active.addListener(_onDownloadChanged);
       }
     }
-    _load();
+    if (DramaFeaturePreferences.allowsKind(widget.item.kind)) _load();
+    unawaited(_loadCatalogueOrder());
   }
 
-  void _onScroll() {
-    final compact = _scroll.hasClients && _scroll.offset > 280;
-    if (_compactTitle.value != compact) _compactTitle.value = compact;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // The keeper measures the outgoing layout from the style store's listener:
+    // build has not started at that point, so the old tree can still be walked.
+    _anchors.attach(AppUiScope.maybeOf(context)?.notifier, context);
+  }
+
+  void _setSynopsisExpanded(bool value) {
+    if (!mounted || _synopsisExpanded == value) return;
+    setState(() => _synopsisExpanded = value);
+  }
+
+  /// One summary for every renderer: the payload abstract first, the
+  /// description fallback otherwise.
+  String get _synopsisText => _bookDetail?.abstract.isNotEmpty == true
+      ? _bookDetail!.abstract
+      : extractMediaDescription(_detail);
+
+  /// Restores upstream's persisted 目录正序/倒序 choice.
+  Future<void> _loadCatalogueOrder() async {
+    final reversed = await CatalogueOrderPreferences.instance.load();
+    if (!mounted || reversed == _catalogueReversed) return;
+    setState(() => _catalogueReversed = reversed);
   }
 
   @override
   void dispose() {
+    DramaFeaturePreferences.instance.enabled.removeListener(_onDramaChanged);
+    _anchors.detach();
     _scroll.dispose();
-    _compactTitle.dispose();
     final download = _download;
     if (download != null) {
       download.removeListener(_onDownloadChanged);
@@ -246,23 +380,44 @@ class _DetailPageState extends State<DetailPage> {
     super.dispose();
   }
 
+  void _onDramaChanged() {
+    if (!_isVideo) return;
+    if (DramaFeaturePreferences.visible) {
+      unawaited(_load());
+    } else {
+      ++_loadGeneration;
+      ++_directoryRetryGeneration;
+      ++_openGeneration;
+      ++_historyGeneration;
+      setState(() {});
+    }
+  }
+
   Future<void> _load() async {
     final generation = ++_loadGeneration;
+    ++_directoryRetryGeneration;
     ++_openGeneration;
     ++_historyGeneration;
     if (mounted) {
       setState(() {
         _loading = true;
-        _error = null;
+        _detailError = null;
+        _directoryError = null;
+        _directoryRetrying = false;
+        _reviewsError = null;
         _detail = null;
         _bookDetail = null;
         _series = SeriesDetail.empty;
         _comments = const BookCommentPage();
+        _commentsLoadingMore = false;
         _allChapters = const [];
-        _chapterPreviews = ChapterSummary.empty;
         _opening = false;
         _resumeIndex = null;
+        _resumeTime = null;
         _cachedBook = null;
+        _volumes = const [];
+        _expandedVolumes.clear();
+        _cachedChapterIds = const {};
       });
     }
 
@@ -273,27 +428,55 @@ class _DetailPageState extends State<DetailPage> {
     }
 
     // 离线时先摸清本地有没有整本缓存：详情页这条路离线必然失败，不该让用户
-    // 对着转圈等到目录请求超时。联网时直接返回，在线路径一次缓存都不查。
+    // 对着骨架屏等到目录请求超时。联网时直接返回，在线路径一次缓存都不查。
     unawaited(_resolveCachedCatalogue(generation));
+
+    final offlineVideo =
+        _isVideo &&
+        widget.detailLoader == null &&
+        widget.directoryLoader == null &&
+        await videoNetworkIsOffline(probe: widget.connectivity);
+    if (!mounted || generation != _loadGeneration) return;
 
     // Detail and directory are independent. Short-drama IDs sometimes do
     // not have a legacy book-detail record, but their episode list is still
     // perfectly playable. Start both before awaiting either so the page waits
     // for the slower request, not the sum of both request times.
     final detailFuture = _capture(
-      (widget.detailLoader ?? ApiClient.instance.detail)(_contentId, tab: _tab),
+      offlineVideo
+          ? Future<Map<String, dynamic>>.error(
+              const ApiException('当前离线，详情暂不可用'),
+            )
+          : (widget.detailLoader ?? ApiClient.instance.detail)(
+              _contentId,
+              tab: _tab,
+            ),
     );
     final directoryFuture = _capture(
-      (widget.directoryLoader ?? ApiClient.instance.directoryChapters)(
-        _contentId,
-        tab: _tab,
-      ),
+      _isVideo
+          ? loadVideoCatalogue(
+              seriesId: _contentId,
+              tab: _tab,
+              episodeId: widget.item.episodeId,
+              title: widget.item.title,
+              loader: widget.directoryLoader == null
+                  ? null
+                  : () => widget.directoryLoader!(_contentId, tab: _tab),
+            ).then((episodes) => [episodes])
+          : (widget.directoryLoader ?? ApiClient.instance.directoryChapters)(
+              _contentId,
+              tab: _tab,
+            ),
     );
-    // Reviews are cosmetic: they load alongside and never gate the page.
-    final extrasFuture = _capture(_loadExtras(_contentId));
-    // Short-drama cast lives on a series endpoint the reading API does not
-    // expose, so it is fetched separately and only for video kinds.
-    final seriesFuture = _isVideo
+    // Reviews and cast are cosmetic: they load alongside and never gate the
+    // page. Each keeps its own inline error so a failure is visible and
+    // retryable in its own section.
+    final extrasFuture = _capture(
+      offlineVideo
+          ? Future.value(const DetailExtras())
+          : _loadExtras(_contentId),
+    );
+    final seriesFuture = _isVideo && !offlineVideo
         ? _capture((widget.seriesLoader ?? _defaultSeries)(_contentId))
         : null;
     final detailResult = await detailFuture;
@@ -301,56 +484,54 @@ class _DetailPageState extends State<DetailPage> {
     if (!mounted || generation != _loadGeneration) return;
 
     final detail = detailResult.value;
-    var volumes = directoryResult.value ?? <List<Chapter>>[];
+    final volumes = directoryResult.value ?? <List<Chapter>>[];
 
-    // A search result can represent a single episode rather than a series.
-    // Keep it playable even when the pseries directory endpoint rejects that
-    // ID; the video endpoint accepts the episode ID directly.
-    if (_isVideo && volumes.isEmpty && widget.item.episodeId != null) {
-      volumes = [
-        [
-          Chapter(
-            itemId: widget.item.episodeId!,
-            title: widget.item.title,
-            volumeName: '剧集',
-          ),
-        ],
-      ];
-    }
-
-    if (volumes.isEmpty && directoryResult.error != null) {
+    final directoryFailed =
+        volumes.every((volume) => volume.isEmpty) &&
+        directoryResult.error != null;
+    CachedBook? cached;
+    if (directoryFailed && _isBook) {
       // 联网取目录失败：先看本地有没有整本缓存。有就把「从缓存阅读」的入口
       // 摆出来，而不是只给一个离线时永远不会成功的重试按钮。
-      final cached = _isBook ? await _cachedCatalogue() : null;
+      cached = await _cachedCatalogue();
       if (!mounted || generation != _loadGeneration) return;
-      setState(() {
-        _cachedBook = cached;
-        _error = userFacingError(directoryResult.error!);
-        _loading = false;
-      });
-      return;
     }
+
+    // The rich metadata rides on the same detail response the page already
+    // fetches, so no extra request is needed for the masthead.
+    final nextBook = detail == null ? null : BookDetail.fromPayload(detail);
+    final nextSummary = nextBook?.abstract.isNotEmpty == true
+        ? nextBook!.abstract
+        : extractMediaDescription(detail);
     setState(() {
       _detail = detail;
-      // The rich metadata rides on the same detail response the page already
-      // fetches, so no extra request is needed for the masthead or stats row.
-      _bookDetail = detail == null ? null : BookDetail.fromPayload(detail);
-      _allChapters = volumes.expand((volume) => volume).toList(growable: false);
-      // A missing optional detail response should not hide a usable list.
-      _error = detail == null && detailResult.error != null && volumes.isEmpty
+      _bookDetail = nextBook;
+      // A different synopsis is a different book/edition: the old expansion no
+      // longer applies. Refreshing the same text keeps it open.
+      if (nextSummary.isNotEmpty && nextSummary != _synopsisOwner) {
+        _synopsisOwner = nextSummary;
+        _synopsisExpanded = false;
+      }
+      _allChapters = directoryFailed
+          ? const []
+          : volumes.expand((volume) => volume).toList(growable: false);
+      _volumes = detailArchiveVolumes(_allChapters);
+      _expandResumeVolume();
+      _cachedBook = cached;
+      _detailError = detail == null && detailResult.error != null
           ? userFacingError(detailResult.error!)
+          : null;
+      _directoryError = directoryFailed
+          ? userFacingError(directoryResult.error!)
           : null;
       _loading = false;
     });
+    unawaited(_loadCachedChapterIds(generation));
     unawaited(_refreshResume());
     unawaited(_maybeAutoOpenReader());
-    unawaited(_loadChapterPreviews(generation));
 
-    final extras = await extrasFuture;
+    await _applyExtras(extrasFuture, generation);
     if (!mounted || generation != _loadGeneration) return;
-    if (extras.value case final DetailExtras loaded) {
-      setState(() => _comments = loaded.comments);
-    }
 
     if (seriesFuture == null) return;
     final series = await seriesFuture;
@@ -358,6 +539,69 @@ class _DetailPageState extends State<DetailPage> {
     if (series.value case final SeriesDetail loaded) {
       setState(() => _series = loaded);
     }
+  }
+
+  /// Applies the review payload or records its own section error.
+  Future<void> _applyExtras(
+    Future<_Captured<DetailExtras>> future,
+    int generation,
+  ) async {
+    final extras = await future;
+    if (!mounted || generation != _loadGeneration) return;
+    if (extras.value case final DetailExtras loaded) {
+      setState(() {
+        _comments = loaded.comments;
+        _commentsLoadingMore = false;
+        _reviewsError = null;
+      });
+    } else {
+      setState(() {
+        _reviewsError = userFacingError(extras.error ?? '书评加载失败');
+      });
+    }
+  }
+
+  /// Retries only the review section; the rest of the page keeps its data.
+  Future<void> _retryReviews() async {
+    final generation = _loadGeneration;
+    setState(() => _reviewsError = null);
+    await _applyExtras(_capture(_loadExtras(_contentId)), generation);
+  }
+
+  /// Retries the novel/comic catalogue without restarting unrelated detail and
+  /// review requests.
+  Future<void> _retryDirectory() async {
+    if (_directoryRetrying) return;
+    final pageGeneration = _loadGeneration;
+    final retryGeneration = ++_directoryRetryGeneration;
+    setState(() => _directoryRetrying = true);
+    final result = await _capture(
+      (widget.directoryLoader ?? ApiClient.instance.directoryChapters)(
+        _contentId,
+        tab: _tab,
+      ),
+    );
+    if (!mounted ||
+        pageGeneration != _loadGeneration ||
+        retryGeneration != _directoryRetryGeneration) {
+      return;
+    }
+    final volumes = result.value ?? const <List<Chapter>>[];
+    final failed =
+        volumes.every((volume) => volume.isEmpty) && result.error != null;
+    setState(() {
+      _directoryRetrying = false;
+      _directoryError = failed ? userFacingError(result.error!) : null;
+      if (!failed) {
+        _allChapters = volumes.expand((volume) => volume).toList();
+        _volumes = detailArchiveVolumes(_allChapters);
+        _cachedBook = null;
+        _expandResumeVolume();
+      }
+    });
+    if (failed) return;
+    unawaited(_refreshResume());
+    unawaited(_loadCachedChapterIds(pageGeneration));
   }
 
   /// Resolves the optional review payload.
@@ -406,10 +650,18 @@ class _DetailPageState extends State<DetailPage> {
   Future<void> _loadMoreComments() async {
     final loader = _commentsLoader();
     if (loader == null || _commentsLoadingMore || !_comments.hasMore) return;
+    final generation = _loadGeneration;
+    final page = _comments;
+    final offset = page.nextOffset;
+    bool isCurrent() =>
+        mounted &&
+        generation == _loadGeneration &&
+        identical(page, _comments) &&
+        offset == _comments.nextOffset;
     setState(() => _commentsLoadingMore = true);
     try {
-      final next = await loader(_comments.nextOffset);
-      if (!mounted) return;
+      final next = await loader(offset);
+      if (!isCurrent()) return;
       setState(() {
         _comments = BookCommentPage(
           comments: [..._comments.comments, ...next.comments],
@@ -424,45 +676,8 @@ class _DetailPageState extends State<DetailPage> {
         _commentsLoadingMore = false;
       });
     } on Exception {
-      if (mounted) setState(() => _commentsLoadingMore = false);
+      if (isCurrent()) setState(() => _commentsLoadingMore = false);
     }
-  }
-
-  /// Loads opening excerpts for the chapters the preview block shows.
-  ///
-  /// One request covers all of them. The upstream field is named `summary`, but
-  /// what it actually returns is the start of the chapter's own text, so the UI
-  /// labels it a preview rather than a synopsis.
-  Future<void> _loadChapterPreviews(int generation) async {
-    final loader = _previewLoader();
-    if (loader == null) return;
-    final ids = _allChapters
-        .take(_previewChapterCount)
-        .map((chapter) => chapter.itemId)
-        .where((id) => id.isNotEmpty)
-        .toList(growable: false);
-    if (ids.isEmpty) return;
-    final ChapterSummary previews;
-    try {
-      previews = await loader(ids);
-    } catch (_) {
-      // Excerpts are decoration; a failed request must not surface an error.
-      return;
-    }
-    if (!mounted || generation != _loadGeneration) return;
-    setState(() => _chapterPreviews = previews);
-  }
-
-  /// Null for offline callers, same rule as [_loadExtras].
-  ChapterPreviewLoader? _previewLoader() {
-    final injected = widget.previewLoader;
-    if (injected != null) return injected;
-    if (widget.detailLoader != null || widget.directoryLoader != null) {
-      return null;
-    }
-    if (_contentId.isEmpty) return null;
-    return (itemIds) =>
-        ApiClient.instance.chapterSummaries(_contentId, itemIds);
   }
 
   /// Same offline rule as [_loadExtras]: an injected loader means the caller
@@ -476,300 +691,918 @@ class _DetailPageState extends State<DetailPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (!DramaFeaturePreferences.allowsKind(widget.item.kind)) {
+      return Scaffold(
+        appBar: AppBar(),
+        body: const Center(child: Text('短剧功能已关闭')),
+      );
+    }
     final palette = HomePalette.of(context);
-    final wide =
-        isWindowsDesktop &&
-        MediaQuery.sizeOf(context).width >= 900;
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value:
-          (palette.dark
-                  ? SystemUiOverlayStyle.light
-                  : SystemUiOverlayStyle.dark)
-              .copyWith(
-                statusBarColor: Colors.transparent,
-                systemNavigationBarColor: palette.canvas,
-              ),
-      child: Scaffold(
-        backgroundColor: palette.canvas,
-        appBar: wide
-            ? null
-            : AppBar(
+    final style = AppUiScope.of(context);
+    _anchors.noteLayoutStyle(style);
+    final classic = style != AppThemeStyle.archive;
+    final desktop =
+        (isWindowsDesktop && MediaQuery.sizeOf(context).width >= 700) ||
+        TabletLayout.activeOf(context, minWidth: 840);
+    final overlay =
+        (palette.dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
+            .copyWith(
+              statusBarColor: Colors.transparent,
+              systemNavigationBarColor: palette.canvas,
+            );
+    // Desktop keeps fqapp's two/three-column workspace for both styles; only
+    // the phone layout has a 经典/档案 split (frosted header + archive sections +
+    // dock vs the old AppBar + hero + 目录 preview + fixed read bar).
+    if (desktop) {
+      return AnnotatedRegion<SystemUiOverlayStyle>(
+        value: overlay,
+        child: Scaffold(
           backgroundColor: palette.canvas,
-          surfaceTintColor: Colors.transparent,
-          scrolledUnderElevation: 0,
-          elevation: 0,
-          toolbarHeight: 60,
-          leadingWidth: 68,
-          leading: Padding(
-            padding: const EdgeInsets.only(left: 20),
-            child: IconButton(
-              tooltip: '返回',
-              onPressed: () => Navigator.maybePop(context),
-              style: IconButton.styleFrom(foregroundColor: palette.ink),
-              icon: const Icon(LucideIcons.arrow_left, size: 23),
-            ),
+          appBar: isWindowsDesktop
+              ? null
+              : AppBar(title: Text(widget.item.title)),
+          body: _desktopBody(palette),
+        ),
+      );
+    }
+    if (classic) {
+      return AnnotatedRegion<SystemUiOverlayStyle>(
+        value: overlay,
+        child: _buildClassicPage(context, palette),
+      );
+    }
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: overlay,
+      child: WenkuPage(
+        header: Builder(builder: _archiveHeader),
+        child: Builder(builder: _phoneBody),
+      ),
+    );
+  }
+
+  /// Upstream `_header`: archive bar with the back action and the cache entry.
+  /// fqapp also keeps the audio entry here (its detail page owns 听书).
+  Widget _archiveHeader(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) => ArchiveHeaderBar(
+      leading: GlassIconButton(
+        icon: CupertinoIcons.back,
+        label: '返回',
+        onPressed: () => Navigator.maybePop(context),
+      ),
+      title: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: AppText(
+          _pageTitle,
+          key: const Key('detail_page_title'),
+          style: const TextStyle(
+            fontSize: 18,
+            height: 1.2,
+            fontWeight: FontWeight.w700,
           ),
-          centerTitle: true,
-          title: ValueListenableBuilder<bool>(
-            valueListenable: _compactTitle,
-            builder: (context, compact, _) => AnimatedSwitcher(
-              duration: MediaQuery.disableAnimationsOf(context)
-                  ? Duration.zero
-                  : const Duration(milliseconds: 180),
-              child: Text(
-                compact
-                    ? widget.item.title
-                    : '${homeKindLabel(widget.item.kind)}详情',
-                key: ValueKey(compact),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: compact ? palette.ink : palette.muted,
-                  fontSize: 14,
-                  fontWeight: compact ? FontWeight.w600 : FontWeight.w400,
+        ),
+      ),
+      actions: [
+        if (_isBook && _allChapters.isNotEmpty && constraints.maxWidth >= 360)
+          GlassIconButton(
+            key: const Key('detail_action_ai'),
+            icon: CupertinoIcons.sparkles,
+            label: '本书 AI 阅读优化',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => AiBookSettingsPage(
+                  bookId: _contentId,
+                  title: widget.item.title,
+                  chapters: _allChapters,
                 ),
               ),
             ),
           ),
-          actions: [
-            ValueListenableBuilder<int>(
-              valueListenable: ShelfStore.instance.listenable,
-              builder: (context, _, _) => IconButton(
-                key: const Key('detail_shelf_button'),
-                tooltip: _inShelf ? '已在书架' : '加入书架',
-                onPressed: _loading || !_supported ? null : _toggleShelf,
-                style: IconButton.styleFrom(
-                  foregroundColor: _inShelf ? HomePalette.accent : palette.ink,
-                  disabledForegroundColor: palette.muted,
+        if (_isBook)
+          GlassIconButton(
+            key: const Key('detail_action_听书'),
+            icon: CupertinoIcons.headphones,
+            label: '听书',
+            onPressed: _openListening,
+          ),
+        if (_isBook)
+          GlassIconButton(
+            key: const Key('detail_action_下载'),
+            icon: _downloadProgress == null
+                ? CupertinoIcons.cloud_download
+                : CupertinoIcons.arrow_down_circle,
+            label: '缓存图书',
+            onPressed: _showDownloadSheet,
+          ),
+        if (_downloadProgress case final progress?)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: SizedBox.square(
+              key: const Key('detail_download_progress'),
+              dimension: 16,
+              // Determinate: a running whole-book batch must not keep an endless
+              // animation (and pumpAndSettle) alive.
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                value: progress.total == 0
+                    ? 0
+                    : progress.completed / progress.total,
+                color: Theme.of(context).colorScheme.onSurface,
+              ),
+            ),
+          ),
+      ],
+    ),
+  );
+
+  String get _shelfLabel => _inShelf ? '移出书架' : '加入书架';
+
+  /// Phone body: upstream `DetailPage.build` — one scroll view with the
+  /// identity block, sections and the inline catalogue, plus the bottom dock.
+  Widget _phoneBody(BuildContext context) {
+    final safe = MediaQuery.paddingOf(context);
+    final edge = MediaQuery.sizeOf(context).width >= 700 ? 40.0 : 24.0;
+    final geometry = glassActionDockGeometry(
+      context,
+      primary: _readBarLabel,
+      secondary: _shelfLabel,
+    );
+    final entries = !_loading && _supported
+        ? detailArchiveContents(
+            chapters: _allChapters,
+            volumes: _volumes,
+            expandedVolumes: _expandedVolumes,
+            reversed: _catalogueReversed,
+          )
+        : const <DetailContentsEntry>[];
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: DefaultTextStyle.merge(
+            style: const TextStyle(letterSpacing: 0),
+            child: RefreshIndicator(
+              onRefresh: _load,
+              color: Theme.of(context).colorScheme.onSurface,
+              backgroundColor: Theme.of(context).colorScheme.surface,
+              child: CustomScrollView(
+                key: const Key('detail_scroll'),
+                controller: _scroll,
+                physics: const BouncingScrollPhysics(
+                  parent: AlwaysScrollableScrollPhysics(),
                 ),
-                icon: Icon(
-                  _inShelf
-                      ? LucideIcons.bookmark_check
-                      : LucideIcons.bookmark_plus,
-                  size: 20,
+                slivers: [
+                  SliverPadding(
+                    padding: EdgeInsets.fromLTRB(
+                      edge + safe.left,
+                      safe.top + FrostedHeader.toolbarHeight + 24,
+                      edge + safe.right,
+                      0,
+                    ),
+                    sliver: SliverToBoxAdapter(child: _phoneIntro(context)),
+                  ),
+                  SliverPadding(
+                    padding: EdgeInsets.fromLTRB(
+                      edge + safe.left,
+                      0,
+                      edge + safe.right,
+                      0,
+                    ),
+                    sliver: SliverList.builder(
+                      itemCount: entries.length,
+                      itemBuilder: (context, index) =>
+                          _directoryEntry(entries[index]),
+                    ),
+                  ),
+                  SliverToBoxAdapter(
+                    child: SizedBox(height: geometry.extent + 20),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          bottom: 0,
+          left: 0,
+          right: 0,
+          child: DetailArchiveDockUnderlay(height: geometry.extent),
+        ),
+        Align(
+          alignment: Alignment.bottomCenter,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              DockLayout.actionSideInset + safe.left,
+              0,
+              DockLayout.actionSideInset + safe.right,
+              DockLayout.bottomPaddingOf(context, viewPadding: true),
+            ),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(
+                maxWidth: DockLayout.actionMaxWidth,
+              ),
+              child: ValueListenableBuilder<int>(
+                valueListenable: ShelfStore.instance.listenable,
+                builder: (context, _, _) => DetailArchiveDock(
+                  primaryLabel: _readBarLabel,
+                  primaryIcon: CupertinoIcons.play_fill,
+                  onPrimary: _supported && !_loading && _allChapters.isNotEmpty
+                      ? _openLastPosition
+                      : null,
+                  primaryLoading: _opening,
+                  secondaryLabel: _shelfLabel,
+                  secondaryIcon: _inShelf
+                      ? CupertinoIcons.bookmark_fill
+                      : CupertinoIcons.bookmark,
+                  onSecondary: _supported && !_loading ? _toggleShelf : null,
                 ),
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.only(right: 16),
-              child: IconButton(
-                key: const Key('detail_refresh_button'),
-                tooltip: '刷新详情',
-                onPressed: _loading || !_supported ? null : _load,
-                style: IconButton.styleFrom(
-                  foregroundColor: palette.ink,
-                  disabledForegroundColor: palette.muted,
-                ),
-                icon: const Icon(LucideIcons.refresh_cw, size: 20),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _phoneIntro(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final summary = _bookDetail?.abstract.isNotEmpty == true
+        ? _bookDetail!.abstract
+        : extractMediaDescription(_detail);
+    final tags = _bookDetail?.tags ?? const <String>[];
+    final hasReviews =
+        _comments.comments.isNotEmpty || _comments.totalCount > 0;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        KeyedSubtree(
+          key: contentAnchorKey('hero'),
+          child: DetailArchiveIdentity(
+            item: widget.item,
+            detail: _bookDetail,
+            onOpenAuthor: _openAuthorAction,
+            lastChapterTitle: _latestChapterTitle,
+            sourceLabel: _sourceLabel,
+          ),
+        ),
+        if (!_supported) ...[
+          const SizedBox(height: 28),
+          _stateCard(
+            icon: LucideIcons.file_question_mark,
+            title: '暂不支持此内容类型',
+            message: '可以返回继续发现其他故事。',
+          ),
+        ] else if (_loading) ...[
+          const SizedBox(height: 28),
+          const SizedBox(
+            height: 310,
+            width: double.infinity,
+            child: LoadingSkeleton(
+              layout: SkeletonLayout.detail,
+              label: '正在加载书籍与目录',
+            ),
+          ),
+          const SizedBox(height: 18),
+          AppText(
+            '正在加载书籍与目录',
+            style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant),
+          ),
+        ] else ...[
+          if (tags.isNotEmpty) ...[
+            const SizedBox(height: 20),
+            DetailArchiveTags(tags: tags),
+          ],
+          if (summary.trim().isNotEmpty) ...[
+            const SizedBox(height: 28),
+            KeyedSubtree(
+              key: contentAnchorKey('synopsis'),
+              child: DetailArchiveSynopsis(
+                text: summary,
+                expanded: _synopsisExpanded,
+                onExpandedChanged: _setSynopsisExpanded,
               ),
             ),
           ],
+          if (_detailError != null) ...[
+            const SizedBox(height: 24),
+            DetailInlineError(message: _detailError!, onRetry: _load),
+          ],
+          if (_series.cast.isNotEmpty) ...[
+            const SizedBox(height: 18),
+            DetailCastRow(cast: _series.cast),
+          ],
+          if (hasReviews || _reviewsError != null) ...[
+            const SizedBox(height: 30),
+            KeyedSubtree(
+              key: contentAnchorKey('reviews'),
+              child: _reviewsSection(
+                HomePalette.of(context),
+                hasReviews: hasReviews,
+                showEmpty: false,
+                flush: true,
+              ),
+            ),
+          ],
+          // Baseline order: 简介 → 目录预览 → 书评 → ID. The inline catalogue
+          // replaces the preview, so the ID row stays above the catalogue
+          // heading (and after the reviews) to remain reachable on long books.
+          const SizedBox(height: 30),
+          KeyedSubtree(
+            key: contentAnchorKey('id'),
+            child: DetailIdRow(id: _contentId),
+          ),
+          const SizedBox(height: 30),
+          KeyedSubtree(
+            key: contentAnchorKey('directory'),
+            child: DetailArchiveContentsHeading(
+              countLabel: _directoryCountLabel,
+              reversed: _catalogueReversed,
+              onToggleOrder: _allChapters.length < 2
+                  ? null
+                  : _toggleCatalogueOrder,
+              onOpenSheet: _allChapters.isEmpty ? null : _openDirectory,
+              progress: _archiveProgress,
+            ),
+          ),
+          if (_directoryError != null)
+            DetailInlineError(message: _directoryError!, onRetry: _load)
+          else if (_allChapters.isEmpty)
+            AppText('暂无章节', style: TextStyle(color: scheme.onSurfaceVariant)),
+        ],
+      ],
+    );
+  }
+
+  /// `5 卷 · 146 章` — the one place the catalogue count appears.
+  String get _directoryCountLabel {
+    if (_isVideo && !hasCompleteEpisodeCatalogue(_allChapters)) {
+      return _allChapters.isEmpty ? '暂无目录' : '完整目录暂不可用';
+    }
+    final volumes = _volumes.where((volume) => volume.title.isNotEmpty).length;
+    return '${volumes > 0 ? '$volumes 卷 · ' : ''}${_allChapters.length} $_chapterUnit';
+  }
+
+  /// fqapp keeps its readout (`23 / 146` + `已读 16% · 3 天前`) beside the
+  /// ported heading; upstream's separate resume box would duplicate it.
+  Widget? get _archiveProgress {
+    final index = _resumeIndex;
+    if (index == null ||
+        _allChapters.isEmpty ||
+        (_isVideo && !hasCompleteEpisodeCatalogue(_allChapters))) {
+      return null;
+    }
+    final number = (index + 1).clamp(1, _allChapters.length);
+    final percent = (number / _allChapters.length * 100).round();
+    final time = _resumeTimeLabel();
+    return DetailArchiveProgress(
+      number: number,
+      total: _allChapters.length,
+      percent: percent,
+      label: time == null || time.isEmpty
+          ? '已读 $percent%'
+          : '已读 $percent% · $time',
+    );
+  }
+
+  Widget _directoryEntry(DetailContentsEntry entry) {
+    final volume = entry.volume;
+    if (volume != null) {
+      final expanded = _expandedVolumes.contains(volume.key);
+      return KeyedSubtree(
+        key: contentAnchorKey('directory/volume:${volume.key}'),
+        child: DetailArchiveVolumeRow(
+          volume: volume,
+          expanded: expanded,
+          chapterCount: volume.length,
+          cacheLabel: _cacheLabel(volume.indexes),
+          onTap: () => setState(() {
+            if (!_expandedVolumes.add(volume.key)) {
+              _expandedVolumes.remove(volume.key);
+            }
+          }),
         ),
-        body: wide
-            ? Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SizedBox(
-                    width: _sideCardWidth(context),
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.fromLTRB(0, 24, 0, 24),
-                      child: _desktopSideCard(palette),
-                    ),
-                  ),
-                  Expanded(
-                    child: RefreshIndicator(
-                      onRefresh: _load,
-                      child: SingleChildScrollView(
-                        controller: _scroll,
-                        physics: const AlwaysScrollableScrollPhysics(),
-                        padding: const EdgeInsets.fromLTRB(24, 24, 32, 32),
-                        child: !_supported
-                            ? _stateCard(
-                                icon: LucideIcons.file_question_mark,
-                                title: '暂不支持此内容类型',
-                                message: '可以返回继续发现其他故事。',
-                              )
-                            : _loading
-                            ? _loadingView(palette)
-                            : _error != null
-                            ? _stateCard(
-                                icon: LucideIcons.wifi_off,
-                                title: '暂时没能加载章节',
-                                message: '请检查网络连接后重试，已缓存内容可离线打开。',
-                                retry: true,
-                                onReadCached: _cachedBook == null
-                                    ? null
-                                    : _readCached,
-                              )
-                            : _content(palette, desktop: true),
-                      ),
-                    ),
-                  ),
-                ],
-              )
-            : Align(
-                alignment: Alignment.topCenter,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 840),
-                  child: RefreshIndicator(
-                    onRefresh: _load,
-                    color: HomePalette.accent,
-                    backgroundColor: palette.surface,
-                    child: CustomScrollView(
-                      key: const Key('detail_scroll'),
-                      controller: _scroll,
-                      physics: const BouncingScrollPhysics(
-                        parent: AlwaysScrollableScrollPhysics(),
-                      ),
-                      slivers: [
-                        SliverToBoxAdapter(
-                          child: DetailHero(
-                            item: widget.item,
-                            scroll: _scroll,
-                            detail: _bookDetail,
-                          ),
-                        ),
-                        SliverPadding(
-                          padding: const EdgeInsets.fromLTRB(20, 0, 20, 28),
-                          sliver: SliverToBoxAdapter(
-                            child: !_supported
-                                ? _stateCard(
-                                    icon: LucideIcons.file_question_mark,
-                                    title: '暂不支持此内容类型',
-                                    message: '可以返回继续发现其他故事。',
-                                  )
-                                : _loading
-                                ? _loadingView(palette)
-                                : _error != null
-                                ? _stateCard(
-                                    icon: LucideIcons.wifi_off,
-                                    title: '暂时没能加载章节',
-                                    message: _cachedBook == null
-                                        ? '请检查网络连接，再试一次。'
-                                        : '网络不可用。这本书已经下载到本地，可以直接离线阅读。',
-                                    retry: true,
-                                    onReadCached: _cachedBook == null
-                                        ? null
-                                        : _readCached,
-                                  )
-                                : _content(palette),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+      );
+    }
+    final index = entry.chapterIndex!;
+    final chapter = _allChapters[index];
+    return KeyedSubtree(
+      key: contentAnchorKey('directory/chapter:${chapter.itemId}'),
+      child: DetailArchiveChapterRow(
+        key: ValueKey('detail-directory-entry-$index'),
+        index: chapter.hasKnownIndex ? index : null,
+        title: chapter.title,
+        current: _resumeIndex == index,
+        cached: _cachedChapterIds.contains(chapter.itemId),
+        onTap: () => _openChapter(chapter),
+      ),
+    );
+  }
+
+  Widget _desktopWorkspacePanel(
+    HomePalette palette,
+    Widget child, {
+    Key? key,
+  }) => Material(
+    key: key,
+    color: palette.surface,
+    clipBehavior: Clip.antiAlias,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(14),
+      side: BorderSide(color: palette.line),
+    ),
+    child: child,
+  );
+
+  Widget _desktopWorkspaceHeading(
+    HomePalette palette, {
+    required String title,
+    required String kicker,
+    Widget? trailing,
+  }) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 16, 16, 14),
+    child: Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  color: palette.ink,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  height: 1.4,
                 ),
               ),
-        bottomNavigationBar: wide
+              const SizedBox(height: 2),
+              Text(
+                kicker,
+                style: TextStyle(
+                  color: palette.muted,
+                  fontSize: 10,
+                  letterSpacing: 1.1,
+                  height: 1.4,
+                ),
+              ),
+            ],
+          ),
+        ),
+        ?trailing,
+      ],
+    ),
+  );
+
+  Widget _desktopWorkspaceHeader(HomePalette palette) => _desktopWorkspacePanel(
+    palette,
+    Padding(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          DetailHero(
+            item: widget.item,
+            detail: _bookDetail,
+            onOpenAuthor: _openAuthorAction,
+            lastChapterTitle: _latestChapterTitle,
+            desktop: true,
+            compactDesktop: MediaQuery.sizeOf(context).width < 1100,
+            horizontalDesktop: true,
+          ),
+          const SizedBox(height: 16),
+          Divider(height: 1, color: palette.line),
+          const SizedBox(height: 8),
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 16,
+            runSpacing: 8,
+            children: [
+              ValueListenableBuilder<int>(
+                valueListenable: ShelfStore.instance.listenable,
+                builder: (context, _, _) => DetailShelfPill(
+                  inShelf: _inShelf,
+                  enabled: !_loading && _supported,
+                  onTap: _toggleShelf,
+                  keyName: 'detail_shelf_button_desktop',
+                ),
+              ),
+              DetailIdRow(id: _contentId, compact: true),
+            ],
+          ),
+        ],
+      ),
+    ),
+    key: const Key('desktop_detail_masthead'),
+  );
+
+  Widget _desktopWorkspaceResume(HomePalette palette) {
+    final index = _resumeIndex;
+    final progress = _archiveProgress;
+    final chapter = index != null && index >= 0 && index < _allChapters.length
+        ? _allChapters[index].title
+        : _directoryCountLabel;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          index == null ? '尚未开始' : '接着上次读到的地方',
+          style: TextStyle(
+            color: palette.muted,
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            letterSpacing: .3,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          chapter,
+          key: const Key('desktop_detail_resume_title'),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: palette.ink,
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        ...?(progress == null
             ? null
-            : _supported && _allChapters.isNotEmpty
-            ? DetailReadBar(
-                label: _readLabel,
-                icon: homeKindIcon(widget.item.kind),
-                opening: _opening,
-                resumeTitle: _resumeIndex == null
-                    ? null
-                    : _allChapters[_resumeIndex!].title,
-                onRead: _openLastPosition,
-                onListen: _isBook ? _openListening : null,
-                onDownload: _isBook ? _toggleDownload : null,
-                download: _isBook ? _downloadProgress : null,
-              )
-            : null,
+            : <Widget>[const SizedBox(height: 8), progress]),
+      ],
+    );
+  }
+
+  Widget _desktopWorkspaceListenButton(HomePalette palette) =>
+      OutlinedButton.icon(
+        key: const Key('detail_listen_button_desktop'),
+        onPressed: _loading || _allChapters.isEmpty ? null : _openListening,
+        style: detailOutlineButtonStyle(
+          palette,
+          minimumSize: const Size(108, 44),
+        ),
+        icon: const Icon(LucideIcons.headphones, size: 16),
+        label: const Text('听书'),
+      );
+
+  Widget _desktopWorkspaceDownloadButton(
+    HomePalette palette,
+  ) => OutlinedButton.icon(
+    key: const Key('detail_download_button_desktop'),
+    onPressed: _loading || _allChapters.isEmpty ? null : _startDesktopDownload,
+    style: detailOutlineButtonStyle(palette, minimumSize: const Size(108, 44)),
+    icon: const Icon(LucideIcons.download, size: 16),
+    label: Text(_downloadProgress == null ? '下载' : '下载中'),
+  );
+
+  Widget _desktopWorkspaceActions(
+    HomePalette palette, {
+    required bool stacked,
+  }) {
+    final primary = FilledButton.icon(
+      key: const Key('detail_read_button_desktop'),
+      onPressed: _opening || _loading || _allChapters.isEmpty
+          ? null
+          : () => unawaited(_openLastPosition()),
+      style: detailPrimaryButtonStyle(
+        palette,
+        minimumSize: const Size.fromHeight(44),
+      ),
+      icon: Icon(homeKindIcon(widget.item.kind), size: 18),
+      label: Text(
+        _opening ? '正在打开…' : _readBarLabel,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+    );
+    if (stacked) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          primary,
+          if (_isBook) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(child: _desktopWorkspaceListenButton(palette)),
+                const SizedBox(width: 8),
+                Expanded(child: _desktopWorkspaceDownloadButton(palette)),
+              ],
+            ),
+          ],
+        ],
+      );
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(width: 204, child: primary),
+        if (_isBook) ...[
+          const SizedBox(width: 8),
+          _desktopWorkspaceListenButton(palette),
+          const SizedBox(width: 8),
+          _desktopWorkspaceDownloadButton(palette),
+        ],
+      ],
+    );
+  }
+
+  Widget _desktopWorkspaceActionStrip(HomePalette palette) =>
+      _desktopWorkspacePanel(
+        palette,
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final stacked = constraints.maxWidth < 940;
+              if (stacked) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _desktopWorkspaceResume(palette),
+                    const SizedBox(height: 14),
+                    _desktopWorkspaceActions(palette, stacked: true),
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 20),
+                      child: _desktopWorkspaceResume(palette),
+                    ),
+                  ),
+                  _desktopWorkspaceActions(palette, stacked: false),
+                ],
+              );
+            },
+          ),
+        ),
+        key: const Key('desktop_detail_actions'),
+      );
+
+  Widget _desktopWorkspaceSynopsis(HomePalette palette) {
+    final hasReviews =
+        _comments.comments.isNotEmpty || _comments.totalCount > 0;
+    return _desktopWorkspacePanel(
+      palette,
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _desktopWorkspaceHeading(palette, title: '作品简介', kicker: 'SYNOPSIS'),
+          Divider(height: 1, color: palette.line),
+          Padding(
+            padding: const EdgeInsets.only(top: 14),
+            child: _detailError == null
+                ? DetailDescription(
+                    text: _synopsisText,
+                    desktop: true,
+                    showHeader: false,
+                    expanded: _synopsisExpanded,
+                    onExpandedChanged: _setSynopsisExpanded,
+                  )
+                : Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: homeGutter),
+                    child: DetailInlineError(
+                      message: _detailError!,
+                      onRetry: _load,
+                    ),
+                  ),
+          ),
+          if (_series.cast.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(homeGutter, 18, homeGutter, 0),
+              child: DetailCastRow(cast: _series.cast),
+            ),
+          const SizedBox(height: 18),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20),
+            child: Divider(height: 1, color: palette.line),
+          ),
+          if (_reviewsError != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: _reviewsSection(
+                palette,
+                hasReviews: false,
+                showEmpty: true,
+                flush: true,
+              ),
+            )
+          else if (hasReviews)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: _reviewsSection(
+                palette,
+                hasReviews: true,
+                showEmpty: false,
+                flush: true,
+              ),
+            )
+          else ...[
+            _desktopWorkspaceHeading(
+              palette,
+              title: '读者书评',
+              kicker: 'REVIEWS',
+              trailing: Text(
+                '暂无',
+                style: TextStyle(color: palette.muted, fontSize: 12),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: _emptyReviews(palette),
+            ),
+          ],
+        ],
+      ),
+      key: const Key('desktop_detail_synopsis'),
+    );
+  }
+
+  Widget _desktopWorkspaceDirectory() => DesktopDetailDirectory(
+    chapters: _allChapters,
+    currentIndex: _resumeIndex,
+    countLabel: _directoryCountLabel,
+    reversed: _catalogueReversed,
+    orderSaving: _catalogueOrderSaving,
+    error: _directoryError,
+    retrying: _directoryRetrying,
+    onRetry: _directoryError == null ? null : _retryDirectory,
+    onToggleOrder: _toggleCatalogueOrder,
+    onSelected: (index) => unawaited(_openChapter(_allChapters[index])),
+    onOpenAll: _openDirectory,
+  );
+
+  Widget _desktopWorkspaceCards(HomePalette palette, {required bool compact}) =>
+      LayoutBuilder(
+        builder: (context, constraints) {
+          if (compact || constraints.maxWidth < 900) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _desktopWorkspaceSynopsis(palette),
+                const SizedBox(height: 16),
+                _desktopWorkspaceDirectory(),
+              ],
+            );
+          }
+          return Row(
+            key: const Key('desktop_detail_workspace_columns'),
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(flex: 9, child: _desktopWorkspaceSynopsis(palette)),
+              const SizedBox(width: 16),
+              Expanded(flex: 11, child: _desktopWorkspaceDirectory()),
+            ],
+          );
+        },
+      );
+
+  Widget _desktopReadingWorkspace(HomePalette palette) {
+    final size = MediaQuery.sizeOf(context);
+    final compact = size.width < 1100;
+    final child = !_supported
+        ? _stateCard(
+            icon: LucideIcons.file_question_mark,
+            title: '暂不支持此内容类型',
+            message: '可以返回继续发现其他故事。',
+          )
+        : _loading
+        ? _loadingView(palette)
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _desktopWorkspaceHeader(palette),
+              const SizedBox(height: 14),
+              _desktopWorkspaceActionStrip(palette),
+              const SizedBox(height: 18),
+              _desktopWorkspaceCards(palette, compact: compact),
+            ],
+          );
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1240),
+        child: RefreshIndicator(
+          onRefresh: _load,
+          color: palette.eink ? palette.ink : HomePalette.accent,
+          backgroundColor: palette.surface,
+          child: SingleChildScrollView(
+            key: Key(
+              compact ? 'desktop-detail-compact' : 'desktop-detail-workspace',
+            ),
+            controller: _scroll,
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: EdgeInsets.fromLTRB(
+              compact ? 16 : 24,
+              compact ? 16 : 24,
+              compact ? 16 : 24,
+              32,
+            ),
+            child: child,
+          ),
+        ),
       ),
     );
   }
 
   /// 桌面两栏布局的左栏卡片（PR #104 评审原型）：封面、书名、元信息、书架/刷新
   /// 和主操作全部收进一张白卡，主按钮不再横跨整个窗口底部。
-  Widget _desktopSideCard(HomePalette palette) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: palette.surface,
+  Widget _desktopSideCard(HomePalette palette, {bool compact = false}) {
+    return Material(
+      color: palette.surface,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: palette.line),
+        side: BorderSide(color: palette.line),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              ValueListenableBuilder<int>(
-                valueListenable: ShelfStore.instance.listenable,
-                builder: (context, _, _) => IconButton(
-                  key: const Key('detail_shelf_button_desktop'),
-                  tooltip: _inShelf ? '已在书架' : '加入书架',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _loading || !_supported ? null : _toggleShelf,
-                  icon: Icon(
-                    _inShelf
-                        ? LucideIcons.bookmark_check
-                        : LucideIcons.bookmark_plus,
-                    size: 18,
-                    color: _inShelf ? HomePalette.accent : palette.ink,
-                  ),
-                ),
-              ),
-              IconButton(
-                key: const Key('detail_refresh_button_desktop'),
-                tooltip: '刷新详情',
-                visualDensity: VisualDensity.compact,
-                onPressed: _loading || !_supported ? null : _load,
-                icon: Icon(
-                  LucideIcons.refresh_cw,
-                  size: 18,
-                  color: palette.ink,
-                ),
-              ),
-            ],
-          ),
-          DetailHero(
-            item: widget.item,
-            scroll: _scroll,
-            detail: _bookDetail,
-            desktop: true,
-          ),
-          const SizedBox(height: 20),
-          FilledButton.icon(
-            key: const Key('detail_read_button_desktop'),
-            onPressed: _opening || _allChapters.isEmpty
-                ? null
-                : () => unawaited(_openLastPosition()),
-            style: FilledButton.styleFrom(
-              backgroundColor: HomePalette.accent,
-              foregroundColor: Colors.white,
-              minimumSize: const Size.fromHeight(44),
-            ),
-            icon: Icon(homeKindIcon(widget.item.kind), size: 18),
-            label: Text(_opening ? '正在打开…' : _readLabel),
-          ),
-          if (_isBook) ...[
-            const SizedBox(height: 8),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
             Row(
+              mainAxisAlignment: MainAxisAlignment.start,
               children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    key: const Key('detail_listen_button_desktop'),
-                    onPressed: _openListening,
-                    icon: const Icon(LucideIcons.headphones, size: 16),
-                    label: const Text('听书'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    key: const Key('detail_download_button_desktop'),
-                    onPressed: _toggleDownload,
-                    icon: const Icon(LucideIcons.download, size: 16),
-                    label: Text(_downloadProgress == null ? '下载' : '下载中'),
+                ValueListenableBuilder<int>(
+                  valueListenable: ShelfStore.instance.listenable,
+                  builder: (context, _, _) => DetailShelfPill(
+                    inShelf: _inShelf,
+                    enabled: !_loading && _supported,
+                    onTap: _toggleShelf,
+                    keyName: 'detail_shelf_button_desktop',
                   ),
                 ),
               ],
             ),
+            const SizedBox(height: 4),
+            DetailHero(
+              item: widget.item,
+              detail: _bookDetail,
+              onOpenAuthor: _openAuthorAction,
+              lastChapterTitle: _latestChapterTitle,
+              desktop: true,
+              compactDesktop: compact,
+            ),
+            const SizedBox(height: 20),
+            FilledButton.icon(
+              key: const Key('detail_read_button_desktop'),
+              onPressed: _opening || _loading || _allChapters.isEmpty
+                  ? null
+                  : () => unawaited(_openLastPosition()),
+              style: detailPrimaryButtonStyle(
+                palette,
+                minimumSize: const Size.fromHeight(44),
+              ),
+              icon: Icon(homeKindIcon(widget.item.kind), size: 18),
+              label: Text(
+                _opening ? '正在打开…' : _readBarLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            if (_isBook) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: const Key('detail_listen_button_desktop'),
+                      onPressed: _loading || _allChapters.isEmpty
+                          ? null
+                          : _openListening,
+                      style: detailOutlineButtonStyle(
+                        palette,
+                        minimumSize: const Size.fromHeight(44),
+                      ),
+                      icon: const Icon(LucideIcons.headphones, size: 16),
+                      label: const Text('听书'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: const Key('detail_download_button_desktop'),
+                      onPressed: _loading || _allChapters.isEmpty
+                          ? null
+                          : _startDesktopDownload,
+                      style: detailOutlineButtonStyle(
+                        palette,
+                        minimumSize: const Size.fromHeight(44),
+                      ),
+                      icon: const Icon(LucideIcons.download, size: 16),
+                      label: Text(_downloadProgress == null ? '下载' : '下载中'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 12),
+            DetailIdRow(id: _contentId, compact: true),
           ],
-        ],
+        ),
       ),
     );
   }
@@ -781,105 +1614,321 @@ class _DetailPageState extends State<DetailPage> {
   /// 铺开，行为不变。
   int _desktopSection = 0;
 
-  /// 左栏卡片宽度：窗口越宽给得越多；900–1200 之间收到 320，保住右栏可用宽度。
-  double _sideCardWidth(BuildContext context) =>
-      MediaQuery.sizeOf(context).width >= 1200 ? 360 : 320;
-
-  Widget _content(HomePalette palette, {bool desktop = false}) {
-    final detail = _bookDetail;
-    final author = detail?.author;
-    final score = detail?.scoreValue;
-    final stats = <DetailStat>[
-      if (detail != null && detail.rankTitle.isNotEmpty)
-        DetailStat(
-          value: detail.rankTitle,
-          label: detail.rank.isEmpty ? '榜单' : detail.rank.first.text,
-          icon: LucideIcons.trophy,
-          accent: true,
-        ),
-      if (detail != null && detail.readLabel.isNotEmpty)
-        DetailStat(value: detail.readLabel, label: '正在阅读'),
-      if (score != null)
-        DetailStat(
-          value: detail!.scoreLabel,
-          label: _comments.scoreLabel.isEmpty ? '读者评分' : _comments.scoreLabel,
-          stars: score / 2,
-        ),
-    ];
-    final trailing = [
-      if (detail?.statusLabel.isNotEmpty == true) detail!.statusLabel,
-      '共 ${_allChapters.length} $_chapterUnit',
-    ].join(' ');
-    final summarySection = <Widget>[
-      DetailDescription(text: extractMediaDescription(_detail)),
-      if (detail != null && detail.tags.isNotEmpty) ...[
-        const SizedBox(height: 18),
-        DetailTagChips(tags: detail.tags),
-      ],
-      const SizedBox(height: 18),
-      // The id the page itself loads the work with, so it can be pasted into
-      // the `id:` search to reopen the same work.
-      DetailIdRow(id: _contentId),
-    ];
-    final directorySection = <Widget>[
-      DetailDirectoryRow(trailing: trailing, onTap: _openDirectory),
-      _directoryPreview(palette),
-    ];
-    final hasReviews =
-        _comments.comments.isNotEmpty || _comments.totalCount > 0;
-    final reviewsSection = <Widget>[
-      DetailReviews(
-        page: _comments,
-        detail: detail,
-        bookId: _contentId,
-        replyLoader: _replyLoader(_contentId),
-        onLoadMore: _comments.hasMore ? _loadMoreComments : null,
-        onOpenAll: _openAllReviews,
-        loadingMore: _commentsLoadingMore,
+  Widget _desktopPanel(HomePalette palette, Widget child) {
+    return Material(
+      key: const Key('desktop-detail-panel'),
+      color: palette.surface,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: palette.line),
       ),
-    ];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (author != null && author.name.isNotEmpty) ...[
-          DetailAuthorRow(
-            author: author,
-            onOpenAuthor: author.id.isEmpty
-                ? null
-                : () => _openAuthor(author.id, author.name),
-          ),
-          const SizedBox(height: 18),
-        ],
-        DetailStatsRow(stats: stats),
-        const SizedBox(height: 20),
-        if (_series.cast.isNotEmpty) ...[
-          DetailCastRow(cast: _series.cast),
-          const SizedBox(height: 20),
-        ],
-        if (desktop) ...[
-          _desktopSectionTabs(palette),
-          const SizedBox(height: 20),
-          ...switch (_desktopSection) {
-            1 => directorySection,
-            2 => hasReviews
-                ? reviewsSection
-                : <Widget>[_emptyReviews(palette)],
-            _ => summarySection,
-          },
-        ] else ...[
-          ...summarySection,
-          const SizedBox(height: 6),
-          ...directorySection,
-          if (hasReviews) ...[
-            const SizedBox(height: 22),
-            Divider(height: 1, color: palette.line),
-            const SizedBox(height: 22),
-            ...reviewsSection,
-          ],
-        ],
-      ],
+      child: child,
     );
   }
+
+  /// Windows 工作区:左边一张资料卡,右边一张内容面板,两栏整组居中。
+  ///
+  /// 旧版把内容列钉在 760 并居中,宽屏下右侧空出一条;>=1400 的第三栏又只剩两枚
+  /// 与资料卡重复的标签,一并去掉。现在内容列随窗口放大(>=1400 给 900,其余
+  /// 840),两栏从同一条顶边起算,整组居中而不是内容列居中。
+  Widget _desktopBody(HomePalette palette) {
+    if (_isBook || _isManga) return _desktopReadingWorkspace(palette);
+    final size = MediaQuery.sizeOf(context);
+    final wide = size.width >= 1400;
+    final sideWidth = wide ? 360.0 : 320.0;
+    final contentMax = wide ? 900.0 : 840.0;
+    // 面板可用高度:窗口高减去上下留白;目录节用它把面板撑到窗口底边。
+    final panelMinHeight = (size.height - 56).clamp(320.0, 1200.0);
+    Widget body({double panelMinHeight = 0}) => !_supported
+        ? _stateCard(
+            icon: LucideIcons.file_question_mark,
+            title: '暂不支持此内容类型',
+            message: '可以返回继续发现其他故事。',
+          )
+        : _loading
+        ? _loadingView(palette)
+        : _content(palette, panelMinHeight: panelMinHeight);
+    Widget mainScroll() => RefreshIndicator(
+      onRefresh: _load,
+      color: palette.eink ? palette.ink : HomePalette.accent,
+      backgroundColor: palette.surface,
+      child: SingleChildScrollView(
+        controller: _scroll,
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.only(bottom: 32),
+        child: body(panelMinHeight: panelMinHeight),
+      ),
+    );
+    if (size.width < 1000) {
+      return RefreshIndicator(
+        onRefresh: _load,
+        color: palette.eink ? palette.ink : HomePalette.accent,
+        backgroundColor: palette.surface,
+        child: SingleChildScrollView(
+          key: const Key('desktop-detail-compact'),
+          controller: _scroll,
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _desktopSideCard(palette, compact: true),
+              const SizedBox(height: 24),
+              body(),
+            ],
+          ),
+        ),
+      );
+    }
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: sideWidth + 24 + contentMax + 48),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+          child: Row(
+            key: Key(wide ? 'desktop-detail-wide' : 'desktop-detail-two'),
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: sideWidth,
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.only(bottom: 32),
+                  child: _desktopSideCard(palette),
+                ),
+              ),
+              const SizedBox(width: 24),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: contentMax),
+                    child: mainScroll(),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 内容面板:分节栏(标签 + 当前分节摘要 + 细线)与其下的正文合成一张卡。
+  Widget _content(HomePalette palette, {double panelMinHeight = 0}) {
+    final hasReviews =
+        _comments.comments.isNotEmpty || _comments.totalCount > 0;
+    // 分节栏右侧只放正文没有的读数;章节总数由目录列自己给出。
+    final summary = _desktopSection == 2 && _comments.totalCount > 0
+        ? '共 ${_comments.totalCount} 条书评'
+        : '';
+    // 只有长列表的目录节把面板撑到窗口底边;简介是一段话,面板随内容收边,
+    // 免得留一张半空的卡。
+    final stretch = _desktopSection == 1 ? panelMinHeight : 0.0;
+    final edge = MediaQuery.sizeOf(context).width >= 1000 ? 20.0 : 16.0;
+    return _desktopPanel(
+      palette,
+      ConstrainedBox(
+        constraints: BoxConstraints(minHeight: stretch),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(edge, edge - 6, edge, edge),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(child: _desktopSectionTabs(palette)),
+                  if (summary.isNotEmpty)
+                    Text(
+                      summary,
+                      key: const Key('detail_section_summary'),
+                      style: TextStyle(color: palette.muted, fontSize: 12),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Divider(height: 1, thickness: 1, color: palette.line),
+              const SizedBox(height: 16),
+              ...switch (_desktopSection) {
+                1 => _desktopDirectoryTab(palette, stretch),
+                2 => <Widget>[
+                  _reviewsSection(
+                    palette,
+                    hasReviews: hasReviews,
+                    showEmpty: true,
+                  ),
+                ],
+                _ => <Widget>[_introSection(palette, desktop: true)],
+              },
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// `3 天前` — when the saved place was written, muted in 目录 progress.
+  String? _resumeTimeLabel() {
+    final time = _resumeTime;
+    if (time == null) return null;
+    final date = DateTime.fromMillisecondsSinceEpoch(time);
+    final diff = DateTime.now().difference(date);
+    if (diff.isNegative || diff.inMinutes < 1) return '刚刚';
+    if (diff.inHours < 1) return '${diff.inMinutes} 分钟前';
+    if (diff.inDays < 1) return '${diff.inHours} 小时前';
+    if (diff.inDays < 7) return '${diff.inDays} 天前';
+    return '${date.month}月${date.day}日';
+  }
+
+  Widget _introSection(HomePalette palette, {bool desktop = false}) {
+    final section = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_detailError != null) ...[
+          const DetailSectionHeader(title: '简介'),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: homeGutter),
+            child: DetailInlineError(message: _detailError!, onRetry: _load),
+          ),
+        ] else ...[
+          DetailDescription(
+            text: _synopsisText,
+            desktop: desktop,
+            expanded: _synopsisExpanded,
+            onExpandedChanged: _setSynopsisExpanded,
+          ),
+        ],
+        if (_series.cast.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(homeGutter, 18, homeGutter, 0),
+            child: DetailCastRow(cast: _series.cast),
+          ),
+      ],
+    );
+    if (!desktop) return section;
+    // 桌面面板比手机宽:绑住简介的行宽,一行别排到五六十个汉字。
+    return Align(
+      alignment: Alignment.topLeft,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 760),
+        child: section,
+      ),
+    );
+  }
+
+  /// The newest chapter for the hero's `更新至 …` line: the payload's own
+  /// title first, then the last catalogue entry.
+  String? get _latestChapterTitle {
+    final payload = _bookDetail?.lastChapterTitle.trim() ?? '';
+    if (payload.isNotEmpty) return payload;
+    if (_allChapters.isEmpty) return null;
+    final title = _allChapters.last.title.trim();
+    return title.isEmpty ? null : title;
+  }
+
+  Widget _reviewsSection(
+    HomePalette palette, {
+    required bool hasReviews,
+    required bool showEmpty,
+    bool flush = false,
+    bool card = false,
+  }) {
+    if (_reviewsError != null) {
+      if (card) {
+        return Padding(
+          padding: EdgeInsets.fromLTRB(
+            flush ? 0 : homeGutter,
+            12,
+            flush ? 0 : homeGutter,
+            0,
+          ),
+          child: SurfacePanel(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '书评',
+                  style: TextStyle(
+                    fontSize: 15,
+                    height: 1.3,
+                    fontWeight: FontWeight.w600,
+                    color: palette.ink,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                DetailInlineError(
+                  message: _reviewsError!,
+                  onRetry: _retryReviews,
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (!flush)
+            const DetailSectionHeader(title: '书评')
+          else
+            ArchiveSection(title: '书评', code: '03 / REVIEWS', subtitle: ''),
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: flush ? 0 : homeGutter),
+            child: DetailInlineError(
+              message: _reviewsError!,
+              onRetry: _retryReviews,
+            ),
+          ),
+        ],
+      );
+    }
+    if (!hasReviews) {
+      return showEmpty ? _emptyReviews(palette) : const SizedBox.shrink();
+    }
+    return DetailReviews(
+      page: _comments,
+      detail: _bookDetail,
+      bookId: _contentId,
+      onLoadMore: _comments.hasMore ? _loadMoreComments : null,
+      onOpenAll: _openAllReviews,
+      loadingMore: _commentsLoadingMore,
+      flush: flush,
+      card: card,
+    );
+  }
+
+  /// 内嵌目录:面板撑满窗口时目录跟着铺到底,不再在面板下留一截空白。
+  List<Widget> _desktopDirectoryTab(
+    HomePalette palette,
+    double panelMinHeight,
+  ) => [
+    DecoratedBox(
+      decoration: BoxDecoration(
+        color: palette.canvas,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: palette.line),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: SizedBox(
+          height: panelMinHeight > 0
+              ? (panelMinHeight - 100).clamp(260.0, 900.0)
+              : (MediaQuery.sizeOf(context).height - 280).clamp(260.0, 640.0),
+          child: DesktopChapterSidebar(
+            width: double.infinity,
+            showBorder: false,
+            backgroundColor: palette.canvas,
+            chapterUnit: _chapterUnit,
+            chapters: _allChapters,
+            currentIndex: _resumeIndex ?? -1,
+            onSelected: (index) => unawaited(_openChapter(_allChapters[index])),
+          ),
+        ),
+      ),
+    ),
+  ];
 
   Widget _desktopSectionTabs(HomePalette palette) {
     const labels = ['简介', '目录', '评论'];
@@ -888,28 +1937,44 @@ class _DetailPageState extends State<DetailPage> {
         for (var i = 0; i < labels.length; i++)
           Padding(
             padding: const EdgeInsets.only(right: 8),
-            child: InkWell(
-              key: Key('detail_section_$i'),
-              borderRadius: BorderRadius.circular(18),
-              onTap: () => setState(() => _desktopSection = i),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
+            child: Material(
+              // `InkWell` paints its splash into the nearest Material
+              // *ancestor*, so the fill has to be the wrapper, not the child:
+              // a Material under the well leaves the ripple on whatever
+              // surface encloses the whole row, hidden behind this opaque
+              // pill. The shape and colours are unchanged.
+              color: _desktopSection == i ? palette.ink : palette.surface,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+                side: BorderSide(
+                  color: _desktopSection == i ? palette.ink : palette.line,
                 ),
-                decoration: BoxDecoration(
-                  color: _desktopSection == i ? palette.ink : palette.surface,
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(
-                    color: _desktopSection == i ? palette.ink : palette.line,
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                key: Key('detail_section_$i'),
+                borderRadius: BorderRadius.circular(18),
+                onTap: () {
+                  setState(() => _desktopSection = i);
+                  if (_scroll.hasClients &&
+                      MediaQuery.sizeOf(context).width >= 1000) {
+                    _scroll.jumpTo(0);
+                  }
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 8,
                   ),
-                ),
-                child: Text(
-                  labels[i],
-                  style: TextStyle(
-                    color: _desktopSection == i ? palette.canvas : palette.ink,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
+                  child: Text(
+                    labels[i],
+                    style: TextStyle(
+                      color: _desktopSection == i
+                          ? palette.canvas
+                          : palette.ink,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ),
@@ -927,45 +1992,24 @@ class _DetailPageState extends State<DetailPage> {
     ),
   );
 
-  Widget _loadingView(HomePalette palette) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 36),
-    child: Column(
-      children: [
-        const SizedBox.square(
-          dimension: 22,
-          child: CircularProgressIndicator(
-            strokeWidth: 2,
-            color: HomePalette.accent,
-          ),
+  Widget _loadingView(HomePalette palette) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      const DetailSkeleton(),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(homeGutter, 18, homeGutter, 24),
+        child: Text(
+          '正在加载书籍与目录',
+          style: TextStyle(color: palette.muted, fontSize: 13),
         ),
-        const SizedBox(height: 16),
-        Text('正在加载书籍与目录', style: TextStyle(color: palette.muted, fontSize: 13)),
-        // 离线时这条请求注定失败；本地有整本缓存就先把入口摆出来，不必让用户
-        // 对着转圈等到超时。与错误卡片共用同一个 key：两种状态互斥，不会同屏。
-        if (_cachedBook != null) ...[
-          const SizedBox(height: 16),
-          FilledButton.icon(
-            key: const Key('detail_read_cached'),
-            onPressed: _readCached,
-            style: FilledButton.styleFrom(
-              backgroundColor: HomePalette.accent,
-              foregroundColor: Colors.white,
-              minimumSize: const Size(110, 48),
-            ),
-            icon: const Icon(LucideIcons.book_open, size: 16),
-            label: const Text('从缓存阅读'),
-          ),
-        ],
-      ],
-    ),
+      ),
+    ],
   );
 
   Widget _stateCard({
     required IconData icon,
     required String title,
     required String message,
-    bool retry = false,
-    VoidCallback? onReadCached,
   }) {
     final palette = HomePalette.of(context);
     return Container(
@@ -995,85 +2039,6 @@ class _DetailPageState extends State<DetailPage> {
             textAlign: TextAlign.center,
             style: TextStyle(color: palette.muted, fontSize: 13, height: 1.6),
           ),
-          // 联网路径失败但本地有整本缓存时，先把「能读」摆出来再谈重试：
-          // 离线时重试永远不会成功。
-          if (onReadCached != null) ...[
-            const SizedBox(height: 16),
-            FilledButton.icon(
-              key: const Key('detail_read_cached'),
-              onPressed: onReadCached,
-              style: FilledButton.styleFrom(
-                backgroundColor: HomePalette.accent,
-                foregroundColor: Colors.white,
-                minimumSize: const Size(110, 48),
-              ),
-              icon: const Icon(LucideIcons.book_open, size: 16),
-              label: const Text('从缓存阅读'),
-            ),
-          ],
-          if (retry) ...[
-            const SizedBox(height: 16),
-            OutlinedButton.icon(
-              onPressed: _load,
-              style: OutlinedButton.styleFrom(
-                foregroundColor: palette.accentText,
-                side: BorderSide(color: palette.line),
-                minimumSize: const Size(110, 48),
-              ),
-              icon: const Icon(LucideIcons.refresh_cw, size: 16),
-              label: const Text('重试'),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  /// A short catalog preview keeps the resume shortcut one tap away; the full
-  /// catalog still opens from the `查看目录` row above it.
-  Widget _directoryPreview(HomePalette palette) {
-    if (_allChapters.isEmpty) {
-      return _stateCard(
-        icon: LucideIcons.list,
-        title: '暂无目录',
-        message: '暂未获取到章节，可以稍后刷新重试。',
-        retry: true,
-      );
-    }
-    final preview = _allChapters
-        .take(_previewChapterCount)
-        .toList(growable: false);
-    return Container(
-      key: const Key('detail_preview_chapters'),
-      decoration: BoxDecoration(
-        color: palette.surface,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: palette.line.withValues(alpha: 0.7)),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        children: [
-          for (var index = 0; index < preview.length; index++) ...[
-            DetailChapterRow(
-              key: ValueKey('detail_preview_chapter_${preview[index].itemId}'),
-              chapter: preview[index],
-              index: index,
-              current: index == _resumeIndex,
-              divider:
-                  index < preview.length - 1 ||
-                  _chapterPreviews.forItem(preview[index].itemId) != null,
-              onTap: () => _openChapter(preview[index]),
-            ),
-            if (_chapterPreviews.forItem(preview[index].itemId)
-                case final String excerpt)
-              _ChapterExcerpt(
-                key: ValueKey(
-                  'detail_preview_excerpt_${preview[index].itemId}',
-                ),
-                text: excerpt,
-                divider: index < preview.length - 1,
-              ),
-          ],
         ],
       ),
     );
@@ -1127,10 +2092,27 @@ class _DetailPageState extends State<DetailPage> {
         // History is optional. Its absence must not block opening a book.
         saved = null;
       }
+      if (saved == null ||
+          ReaderChapterOrder.instance.needsOrderForResume(
+            saved,
+            audioOnly: true,
+          )) {
+        await ReaderChapterOrder.instance.load();
+      }
       if (!mounted || generation != _openGeneration || _allChapters.isEmpty) {
         return;
       }
-      final index = resumeAudioChapterIndex(saved, _allChapters) ?? 0;
+      final index =
+          ReaderChapterOrder.instance.resolveResumeSourceIndex(
+            _contentId,
+            _allChapters,
+            saved,
+            audioOnly: true,
+          ) ??
+          ReaderChapterOrder.instance.defaultStartIndex(
+            _contentId,
+            _allChapters,
+          );
       await _push(
         AudioPage(
           bookId: _contentId,
@@ -1156,7 +2138,19 @@ class _DetailPageState extends State<DetailPage> {
   ///
   /// Note: 详情页「下载」直接下全本、下载的章节不受缓存预算清理 — 见
   /// .agents/notes/implemented/feature/2026-09-20-offline-whole-book-download.md
-  void _toggleDownload() {
+  bool get _offersIllustrationDownload =>
+      _isBook &&
+      (widget.chapterCache ?? ChapterCacheStore.instance) is ChapterCacheStore;
+
+  void _startDesktopDownload() {
+    if (_offersIllustrationDownload && _downloadProgress == null) {
+      unawaited(_showDownloadSheet());
+    } else {
+      _toggleDownload();
+    }
+  }
+
+  void _toggleDownload({bool includeIllustrations = false}) {
     if (_allChapters.isEmpty) return;
     final running = _download;
     if (running != null && running.value.running) {
@@ -1164,12 +2158,45 @@ class _DetailPageState extends State<DetailPage> {
       return;
     }
     final cache = widget.chapterCache ?? ChapterCacheStore.instance;
-    final startIndex = (_resumeIndex ?? 0).clamp(0, _allChapters.length - 1);
-    final count = _allChapters.length - startIndex;
-    if (count <= 0) {
-      _snack('没有可缓存的章节');
+    unawaited(
+      _startWholeBookDownload(
+        cache,
+        includeIllustrations: includeIllustrations,
+      ).catchError((Object _) {
+        if (mounted) _snack('缓存未能开始，请重试');
+      }),
+    );
+  }
+
+  /// Starts the whole-book batch from the first chapter that is not cached yet.
+  ///
+  /// Check the entire directory, including unread or evicted chapters before
+  /// the reading position. [ChapterDownload] reuses cached bodies in the rest
+  /// of the batch, so resuming a download does not re-fetch them.
+  Future<void> _startWholeBookDownload(
+    ChapterCache cache, {
+    required bool includeIllustrations,
+  }) async {
+    await ReaderChapterOrder.instance.load();
+    final ordered = ReaderChapterOrder.instance.chapters(
+      _contentId,
+      _allChapters,
+    );
+    var startIndex = 0;
+    if (!includeIllustrations) {
+      final cached = await cache.cachedChapterIds(_contentId);
+      if (!mounted) return;
+      startIndex = ordered.indexWhere(
+        (chapter) => !cached.contains(chapter.itemId),
+      );
+      if (startIndex < 0) {
+        _snack('已全部缓存');
+        return;
+      }
+    } else if (!mounted) {
       return;
     }
+    final count = ordered.length - startIndex;
     _attachDownload(
       WholeBookDownload.start(
         cache: cache,
@@ -1184,6 +2211,89 @@ class _DetailPageState extends State<DetailPage> {
             (chapter) => ApiClient.instance.contentText(chapter.itemId),
         startIndex: startIndex,
         count: count,
+        readingOrder: ordered,
+        includeIllustrations: includeIllustrations,
+      ),
+    );
+  }
+
+  /// 底栏「下载」：整本下载与离线缓存收进同一个弹层，手机上不再多摆按钮。
+  Future<void> _showDownloadSheet() async {
+    final palette = HomePalette.of(context);
+    final progress = _downloadProgress;
+    final cached = _cachedBook != null;
+    final active = WholeBookDownload.active;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: homeSheetColor(palette),
+      shape: homeSheetShape(palette),
+      builder: (sheetContext) => SafeArea(
+        top: false,
+        child: Padding(
+          key: const Key('detail_download_sheet'),
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+          child: ListView(
+            shrinkWrap: true,
+            primary: false,
+            padding: EdgeInsets.zero,
+            children: [
+              DetailSheetOption(
+                key: const Key('detail_download_all'),
+                icon: LucideIcons.download,
+                title: '整本下载',
+                subtitle: progress != null
+                    ? '下载中 ${progress.completed}/${progress.total}'
+                    : (_allChapters.isEmpty
+                          ? '目录加载中'
+                          : '缓存全部 ${_allChapters.length}$_chapterUnit'),
+                enabled: _allChapters.isNotEmpty,
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  _toggleDownload();
+                },
+              ),
+              if (_offersIllustrationDownload && progress == null)
+                DetailSheetOption(
+                  key: const Key('detail_download_with_illustrations'),
+                  icon: LucideIcons.image,
+                  title: '整本下载（含插图）',
+                  subtitle: '保存正文和图片，可断网阅读',
+                  enabled: _allChapters.isNotEmpty,
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    _toggleDownload(includeIllustrations: true);
+                  },
+                ),
+              if (active != null &&
+                  active.book.id == _contentId &&
+                  !active.value.running &&
+                  active.value.missingIllustrationChapters.isNotEmpty)
+                MissingIllustrationChapters(
+                  chapters: active.value.missingIllustrationChapters,
+                  onRetry: () {
+                    if (!identical(WholeBookDownload.active, active) ||
+                        active.value.running) {
+                      return;
+                    }
+                    Navigator.pop(sheetContext);
+                    _attachDownload(active);
+                    unawaited(active.retryMissingIllustrations());
+                  },
+                ),
+              DetailSheetOption(
+                key: const Key('detail_download_cached'),
+                icon: LucideIcons.book_open,
+                title: '离线缓存',
+                subtitle: cached ? '用本地整本缓存直接阅读' : '暂无本地缓存',
+                enabled: cached,
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  unawaited(_readCached());
+                },
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1256,14 +2366,118 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   int? _savedIndex(Map<String, dynamic>? saved) => _isAudio
-      ? resumeAudioChapterIndex(saved, _allChapters)
+      ? ReaderChapterOrder.instance.resolveResumeSourceIndex(
+          _contentId,
+          _allChapters,
+          saved,
+          audioOnly: true,
+        )
+      : _isBook
+      ? ReaderChapterOrder.instance.resolveResumeSourceIndex(
+          _contentId,
+          _allChapters,
+          saved,
+        )
       : resumeEpisodeIndex(saved, _allChapters);
 
   Future<void> _refreshResume() async {
     final generation = ++_historyGeneration;
     final saved = await _readSavedRecord();
+    if ((_isBook || _isAudio) &&
+        ReaderChapterOrder.instance.needsOrderForResume(
+          saved,
+          audioOnly: _isAudio,
+        )) {
+      await ReaderChapterOrder.instance.load();
+    }
     if (!mounted || generation != _historyGeneration) return;
-    setState(() => _resumeIndex = _savedIndex(saved));
+    final next = _savedIndex(saved);
+    final time = switch (saved?['time']) {
+      final num value when value > 0 => value.toInt(),
+      _ => null,
+    };
+    if (next == _resumeIndex && time == _resumeTime) return;
+    setState(() {
+      _resumeIndex = next;
+      _resumeTime = time;
+      _expandResumeVolume();
+    });
+  }
+
+  /// Upstream expands the volume that holds the saved chapter. An unread book
+  /// opens its first volume instead, so the catalogue always has visible rows
+  /// (the previous fqapp preview did the same with its first three chapters).
+  void _expandResumeVolume() {
+    final volume = detailArchiveVolumeFor(_volumes, _resumeIndex);
+    if (volume != null && volume.title.isNotEmpty) {
+      _expandedVolumes.add(volume.key);
+      return;
+    }
+    if (_expandedVolumes.isNotEmpty) return;
+    for (final candidate in _volumes) {
+      if (candidate.title.isNotEmpty) {
+        _expandedVolumes.add(candidate.key);
+        return;
+      }
+    }
+  }
+
+  /// Per-chapter cache marks in the inline catalogue (upstream reads the
+  /// offline repository the same way). Decorative: failures stay silent.
+  Future<void> _loadCachedChapterIds(int generation) async {
+    if (!_isBook || _allChapters.isEmpty) return;
+    // Same offline rule as [_loadExtras]: an injected loader means the caller
+    // drives its own data, so the page must not open the real cache behind it.
+    final cache =
+        widget.chapterCache ??
+        (widget.detailLoader != null || widget.directoryLoader != null
+            ? null
+            : ChapterCacheStore.instance);
+    if (cache == null) return;
+    try {
+      final ids = await cache.cachedChapterIds(_contentId);
+      if (!mounted || generation != _loadGeneration) return;
+      setState(() => _cachedChapterIds = ids);
+    } catch (_) {
+      // A broken cache must not take the detail page down.
+    }
+  }
+
+  /// `已缓存`, `已缓存 12 / 146`, or `未缓存`; null for non-book media.
+  String? _cacheLabel(Iterable<int> indexes) {
+    if (!_isBook) return null;
+    final list = indexes.toList(growable: false);
+    if (list.isEmpty) return null;
+    final count = list
+        .where(
+          (index) => _cachedChapterIds.contains(_allChapters[index].itemId),
+        )
+        .length;
+    if (count == 0) return '未缓存';
+    return count == list.length ? '已缓存' : '已缓存 $count / ${list.length}';
+  }
+
+  /// Flips the inline catalogue and persists the choice, like upstream's
+  /// `setReaderPreferences(catalogueReversed: …)`. A failed write keeps the
+  /// in-session order and tells the user.
+  Future<void> _toggleCatalogueOrder() async {
+    if (_catalogueOrderSaving) return;
+    final next = !_catalogueReversed;
+    setState(() {
+      _catalogueOrderSaving = true;
+      _catalogueReversed = next;
+    });
+    final saved = await CatalogueOrderPreferences.instance.save(next);
+    if (!mounted) return;
+    setState(() => _catalogueOrderSaving = false);
+    if (!saved) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('目录顺序保存失败，请重试'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    }
   }
 
   /// 「点击书籍直接进入阅读」：详情页加载出目录后，直接按上次进度进
@@ -1286,6 +2500,14 @@ class _DetailPageState extends State<DetailPage> {
     setState(() => _opening = true);
     try {
       final saved = await _readSavedRecord();
+      if ((_isBook || _isAudio) &&
+          (saved == null ||
+              ReaderChapterOrder.instance.needsOrderForResume(
+                saved,
+                audioOnly: _isAudio,
+              ))) {
+        await ReaderChapterOrder.instance.load();
+      }
       if (!mounted || generation != _openGeneration || _allChapters.isEmpty) {
         return;
       }
@@ -1298,7 +2520,14 @@ class _DetailPageState extends State<DetailPage> {
         );
         return;
       }
-      final index = restored ?? 0;
+      final index =
+          restored ??
+          (_isBook || _isAudio
+              ? ReaderChapterOrder.instance.defaultStartIndex(
+                  _contentId,
+                  _allChapters,
+                )
+              : 0);
       _openChapter(_allChapters[index], replace: replace);
     } finally {
       if (mounted && generation == _openGeneration) {
@@ -1308,10 +2537,17 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   Future<void> _openChapter(Chapter chapter, {bool replace = false}) async {
+    if (!DramaFeaturePreferences.allowsKind(widget.item.kind)) return;
     // An explicit chapter selection supersedes any pending resume lookup.
     ++_openGeneration;
     ++_historyGeneration;
     if (_opening) setState(() => _opening = false);
+    if (_isVideo && !supportsVideoPlayback) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('当前平台暂不支持视频播放')));
+      return;
+    }
     final index = _allChapters.indexWhere((c) => c.itemId == chapter.itemId);
     final startIndex = index < 0 ? 0 : index;
     final page = switch (widget.item.kind) {
@@ -1348,6 +2584,7 @@ class _DetailPageState extends State<DetailPage> {
         shelfItem: widget.item,
       ),
       _ => ReaderPage(
+        bookDetail: _bookDetail,
         bookId: _contentId,
         title: widget.item.title,
         cover: widget.item.cover,
@@ -1419,41 +2656,6 @@ class _DetailPageState extends State<DetailPage> {
   }
 }
 
-/// Opening lines of a chapter, shown under its row in the preview block.
-///
-/// The upstream field is named `summary`, but what it returns is the chapter's
-/// own opening text, so it is presented as a preview rather than a synopsis and
-/// clipped to a few lines.
-class _ChapterExcerpt extends StatelessWidget {
-  final String text;
-  final bool divider;
-
-  const _ChapterExcerpt({super.key, required this.text, required this.divider});
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = HomePalette.of(context);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            text,
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(color: palette.muted, fontSize: 12, height: 1.7),
-          ),
-          if (divider) ...[
-            const SizedBox(height: 12),
-            Divider(height: 1, color: palette.line.withValues(alpha: 0.5)),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
 /// 点书卡片的统一入口：默认进详情页；用户开了设置 → 阅读 →「点书直达阅读器」
 /// 时，详情页加载完目录后自动按上次进度进阅读器（小说/漫画），返回时回到点书
 /// 的页面。听书/短剧与加载失败时仍停留在详情页。
@@ -1466,9 +2668,27 @@ Future<void> openBookDetail(
   MediaItem item, {
   BookOpenEntry entry = BookOpenEntry.discover,
 }) async {
+  if (!DramaFeaturePreferences.allowsKind(item.kind)) return;
+  // 书旗条目走自己的详情页：它的 bookId 是另一套命名空间，番茄的 DetailPage
+  // 会拿这个 id 去查番茄接口，必然查不到。
+  if (isShuqiItem(item)) {
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => ShuqiDetailPage(
+          bookId: item.id,
+          initialTitle: item.title,
+          initialCover: item.cover,
+        ),
+      ),
+    );
+    return;
+  }
   final preferences = BookOpenPreferences.instance;
   await preferences.load();
-  if (!context.mounted) return;
+  if (!context.mounted || !DramaFeaturePreferences.allowsKind(item.kind)) {
+    return;
+  }
   await Navigator.push(
     context,
     MaterialPageRoute<void>(

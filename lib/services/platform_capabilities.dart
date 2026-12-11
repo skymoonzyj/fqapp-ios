@@ -1,29 +1,29 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
-/// Platform facts used to expose only controls with a working implementation.
-/// PiP availability is supplied by the native runtime, never inferred from iOS.
-class PlatformCapabilities {
-  const PlatformCapabilities.forPlatform(
-    this.platform, {
-    this.pictureInPictureSupported = false,
-  });
+import 'desktop_platform.dart';
 
-  final TargetPlatform platform;
-  final bool pictureInPictureSupported;
+bool get supportsSystemTts => !isWindowsDesktop;
 
-  static PlatformCapabilities get current =>
-      PlatformCapabilities.forPlatform(defaultTargetPlatform);
+const windowsSystemTtsUnavailableMessage = 'Windows 版暂不支持系统朗读，请使用智能朗读';
 
-  bool get reader =>
-      platform == TargetPlatform.android ||
-      platform == TargetPlatform.iOS ||
-      platform == TargetPlatform.windows;
-  bool get speech => reader;
-  bool get overlayPermission => platform == TargetPlatform.android;
-  bool get decoderPreference => platform == TargetPlatform.android;
-  bool get eink =>
-      platform == TargetPlatform.android || platform == TargetPlatform.windows;
-  bool get volumePaging => platform == TargetPlatform.android;
-  bool get pictureInPicture =>
-      platform == TargetPlatform.iOS && pictureInPictureSupported;
+void requireSystemTtsSupport() {
+  if (!supportsSystemTts) {
+    throw PlatformException(
+      code: 'unsupported_platform',
+      message: windowsSystemTtsUnavailableMessage,
+    );
+  }
 }
+
+/// 视频播放是否可用。
+///
+/// 视频依赖原生播放器：Android 走 ExoPlayer 平台通道（`fqapp/native_player`），
+/// 桌面与 iOS 走进程内的 media_kit —— iOS 没有原生播放器通道，由
+/// `IosPlatform` 把它接到 Dart 侧，能力等同桌面版(没有悬浮窗与画中画)。
+bool get supportsVideoPlayback =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS ||
+        isWindowsDesktop ||
+        isMacOSDesktop);

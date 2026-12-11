@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:fqapp/pages/about_page.dart';
@@ -20,6 +20,6 @@ void main() {
     final expected = '${match!.group(1)} (${match.group(2)})';
 
     await tester.pumpWidget(const MaterialApp(home: AboutPage()));
-    expect(find.text(expected), findsOneWidget);
+    expect(find.textContaining('$expected · '), findsOneWidget);
   });
 }

@@ -1,20 +1,18 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/services/chapter_cache_store.dart';
-import 'package:fqapp/services/secure_key_provider.dart';
 
 void main() {
   late Directory directory;
-  late SecureKeyProvider keys;
   setUp(() async {
     directory = await Directory.systemTemp.createTemp(
       'fqapp-chapter-cache-test-',
     );
     Hive.init(directory.path);
-    keys = SecureKeyProvider(storage: InMemorySecureKeyStorage());
   });
   tearDown(() async {
     await Hive.close();
@@ -24,14 +22,14 @@ void main() {
   test(
     'catalog and text survive reopening, including colliding chapter IDs',
     () async {
-      final store = ChapterCacheStore(keys: keys, );
+      final store = ChapterCacheStore();
       await store.saveBook(_book('a'));
       await store.saveBook(_book('b'));
       await _write(store, 'a', 'same', '第一本正文');
       await _write(store, 'b', 'same', '第二本正文');
       await Hive.close();
 
-      final reopened = ChapterCacheStore(keys: keys, );
+      final reopened = ChapterCacheStore();
       expect(await reopened.read(bookId: 'a', chapterId: 'same'), '第一本正文');
       expect(await reopened.read(bookId: 'b', chapterId: 'same'), '第二本正文');
       final books = await reopened.books();
@@ -41,8 +39,114 @@ void main() {
     },
   );
 
+  test(
+    'legacy chapter box catalogue migrates without opening the body box',
+    () async {
+      final legacy = await Hive.openBox<dynamic>('chapter_cache_v1');
+      await legacy.put('book:legacy', {
+        'id': 'legacy',
+        'title': '旧书',
+        'cover': '',
+        'chapters': [
+          {'itemId': '1', 'title': '第一章', 'volumeName': ''},
+        ],
+      });
+      await legacy.put('chapter:["legacy","1"]', {
+        'bookId': 'legacy',
+        'chapterId': '1',
+        'title': '第一章',
+        'text': '旧正文',
+        'bytes': 9,
+      });
+      await legacy.close();
+
+      final store = ChapterCacheStore();
+      final books = await store.books();
+      expect(books.single.book.id, 'legacy');
+      expect(books.single.stats.chapterCount, 1);
+      expect(books.single.stats.byteCount, 9);
+      expect(Hive.isBoxOpen('chapter_cache_v1'), isFalse);
+    },
+  );
+
+  test('catalogue queries do not open the chapter body box', () async {
+    final store = ChapterCacheStore();
+    await store.saveBook(_book('a'));
+    await store.books();
+    await store.savedCatalogue('a');
+    await store.cachedBook('a');
+    await store.cachedChapterIds('a');
+    await store.stats();
+    expect(Hive.isBoxOpen('chapter_cache_v1'), isFalse);
+  });
+
+  test('a reopened cache reuses the persisted byte count', () async {
+    final store = ChapterCacheStore();
+    await _write(store, 'a', '1', '中文正文');
+    expect(store.textEncodes, 0);
+    await Hive.close();
+
+    final reopened = ChapterCacheStore();
+    expect((await reopened.stats()).byteCount, 12);
+    expect((await reopened.books()).single.stats.byteCount, 12);
+    expect(reopened.textEncodes, 0);
+  });
+
+  test(
+    'offline illustration bytes follow saved images across reopen and clear',
+    () async {
+      const bookIds = ['a', 'shuqi:123'];
+      const url = 'https://images.example.test/chapter.png';
+      final store = ChapterCacheStore();
+      expect(await store.offlineIllustrationBytes(bookIds), isEmpty);
+      for (final id in bookIds) {
+        await store.write(
+          bookId: id,
+          chapterId: '1',
+          title: '第一章',
+          text: '中文正文',
+          pinned: true,
+        );
+      }
+      await store.saveOfflineIllustration('a', '1', url, Uint8List(7));
+      await store.saveOfflineIllustration(
+        'a',
+        '1',
+        'https://images.example.test/another.png',
+        Uint8List(11),
+      );
+      await store.saveOfflineIllustration('shuqi:123', '1', url, Uint8List(19));
+      await Hive.close();
+
+      final reopened = ChapterCacheStore();
+      expect(await reopened.offlineIllustrationBytes(bookIds), {
+        'a': 18,
+        'shuqi:123': 19,
+      });
+      expect(Hive.isBoxOpen('chapter_cache_v1'), isFalse);
+      expect((await reopened.stats(bookId: 'a')).byteCount, 12);
+
+      await reopened.saveOfflineIllustration(
+        'a',
+        '1',
+        '$url?x-expires=99&x-signature=rotated',
+        Uint8List(13),
+      );
+      expect(await reopened.offlineIllustrationBytes(bookIds), {
+        'a': 24,
+        'shuqi:123': 19,
+      });
+      await reopened.clear(bookId: 'a');
+      expect(await reopened.offlineIllustrationBytes(bookIds), {
+        'shuqi:123': 19,
+      });
+      await reopened.clear();
+      expect(await reopened.offlineIllustrationBytes(bookIds), isEmpty);
+    },
+  );
+
   test('evicts least recently read text and enforces the byte limit', () async {
-    final store = ChapterCacheStore(keys: keys, maxEntries: 2, maxBytes: 12);
+    final store = ChapterCacheStore(maxEntries: 2, maxBytes: 12);
     await _write(store, 'a', '1', 'aaaa');
     await _write(store, 'a', '2', 'bbbb');
     await store.read(bookId: 'a', chapterId: '1');
@@ -59,7 +163,7 @@ void main() {
   test(
     'a catalogue saved before its first chapter survives other evictions',
     () async {
-      final store = ChapterCacheStore(keys: keys, maxEntries: 2);
+      final store = ChapterCacheStore(maxEntries: 2);
       // The download sheet saves the catalogues before any chapter lands.
       await store.saveBook(_book('a'));
       await store.saveBook(_book('x'));
@@ -67,7 +171,7 @@ void main() {
       await _write(store, 'x', '2', '正文二');
       // Another book's write evicts a chapter while 'x' still has text cached.
       await _write(store, 'x', '3', '正文三');
-      final box = Hive.box('chapter_cache_v1_enc');
+      final box = Hive.box('chapter_cache_catalog_v1');
       // A catalogue survives while any of its chapters is still cached.
       expect(box.containsKey('book:x'), isTrue);
       // The interrupted download of 'a' resumes and fills its chapters.
@@ -92,7 +196,7 @@ void main() {
   test(
     'clear is ordered after pending writes and preserves reading history',
     () async {
-      final store = ChapterCacheStore(keys: keys, );
+      final store = ChapterCacheStore();
       final history = await Hive.openBox('history');
       await history.put('a', {'position': 35});
       final operations = [
@@ -114,9 +218,10 @@ void main() {
   test(
     'damaged metadata cannot block cache reads or defeat capacity limits',
     () async {
-      final store = ChapterCacheStore(keys: keys, maxBytes: 8);
+      final store = ChapterCacheStore(maxBytes: 8);
       await store.saveBook(_book('a'));
-      final box = Hive.box('chapter_cache_v1_enc');
+      await store.read(bookId: 'a', chapterId: '__open__');
+      final box = Hive.box('chapter_cache_v1');
       await box.put('chapter:["a","same"]', {
         'bookId': 'a',
         'chapterId': 'same',
@@ -135,13 +240,52 @@ void main() {
   );
 
   test(
+    'a stored count equal to the ASCII length is re-measured for CJK text',
+    () async {
+      final store = ChapterCacheStore(maxBytes: 8);
+      await store.saveBook(_book('a'));
+      await store.read(bookId: 'a', chapterId: '__open__');
+      final box = Hive.box('chapter_cache_v1');
+      // 1000 个汉字：UTF-16 长度 1000，真实 UTF-8 是 3000 字节。旧的
+      // [len, len*3] 校验会把这个少报的 len 当成合法测量值，容量上限失效。
+      await box.put('chapter:["a","same"]', {
+        'bookId': 'a',
+        'chapterId': 'same',
+        'text': '汉' * 1000,
+        'bytes': 1000,
+      });
+      expect((await store.stats()).byteCount, 3000);
+      expect(store.textEncodes, 1);
+    },
+  );
+
+  test(
+    'an all-ASCII count equal to the code-unit length is still trusted',
+    () async {
+      final store = ChapterCacheStore();
+      await store.saveBook(_book('a'));
+      await store.read(bookId: 'a', chapterId: '__open__');
+      final box = Hive.box('chapter_cache_v1');
+      await box.put('chapter:["a","same"]', {
+        'bookId': 'a',
+        'chapterId': 'same',
+        'text': 'abcdef',
+        'bytes': 6,
+      });
+      expect((await store.stats()).byteCount, 6);
+      expect(store.textEncodes, 0);
+    },
+  );
+
+  test(
     'clearing a book removes damaged chapter records without touching others',
     () async {
-      final store = ChapterCacheStore(keys: keys, );
+      final store = ChapterCacheStore();
       await store.saveBook(_book('a'));
       await store.saveBook(_book('ab'));
       await _write(store, 'ab', 'same', 'Unrelated content');
-      final box = Hive.box('chapter_cache_v1_enc');
+      await store.read(bookId: 'a', chapterId: '__open__');
+      final box = Hive.box('chapter_cache_v1');
       await box.put('chapter:["a","same"]', {'text': 42});
       await box.put('chapter:["a","truncated"]', 'truncated data');
       await store.clear(bookId: 'a');
@@ -157,7 +301,7 @@ void main() {
   test(
     'an access-time write failure does not hide readable offline text',
     () async {
-      final store = ChapterCacheStore(keys: keys, hive: _ReadOnlyHive());
+      final store = ChapterCacheStore(hive: _ReadOnlyHive());
       expect(
         await store.read(bookId: 'a', chapterId: 'same'),
         'Readable content',
@@ -171,7 +315,7 @@ void main() {
       // Why a download has to be pinned: under the automatic budget, an uncapped
       // "download everything" deletes the chapters the reader is standing on and
       // leaves only the tail of the catalogue.
-      final store = ChapterCacheStore(keys: keys, maxEntries: 3);
+      final store = ChapterCacheStore(maxEntries: 3);
       for (var index = 1; index <= 6; index++) {
         await _write(store, 'a', '$index', '正文$index');
       }
@@ -180,7 +324,7 @@ void main() {
   );
 
   test('a pinned download runs past the cap intact', () async {
-    final store = ChapterCacheStore(keys: keys, maxEntries: 3);
+    final store = ChapterCacheStore(maxEntries: 3);
     for (var index = 1; index <= 6; index++) {
       await _write(store, 'a', '$index', '正文$index', pinned: true);
     }
@@ -188,7 +332,7 @@ void main() {
   });
 
   test('pinned downloads do not spend the automatic budget', () async {
-    final store = ChapterCacheStore(keys: keys, maxEntries: 2);
+    final store = ChapterCacheStore(maxEntries: 2);
     for (final id in ['p1', 'p2', 'p3']) {
       await _write(store, 'a', id, '下载$id', pinned: true);
     }

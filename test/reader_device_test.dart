@@ -12,24 +12,6 @@ void main() {
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
   test(
-    'awake requests are session scoped and closed readers cannot reacquire',
-    () async {
-      final calls = <MethodCall>[];
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        calls.add(call);
-        return null;
-      });
-      final device = ReaderDevice();
-      await device.start(followSystem: true, brightness: 0.5);
-      await device.keepScreenOn(true);
-      await device.close();
-      await device.keepScreenOn(true);
-      expect(calls.map((c) => c.method), ['start', 'keepScreenOn', 'stop']);
-      expect(calls[1].arguments['session'], calls[0].arguments['session']);
-    },
-  );
-
-  test(
     'reader brightness commands use one session and close prevents reuse',
     () async {
       final calls = <MethodCall>[];
@@ -117,7 +99,7 @@ void main() {
         return null;
       });
       final device = ReaderDevice();
-      await device.setImmersive(true);
+      await device.setImmersive(true, showStatusBar: true);
       await device.setImmersive(false);
       await device.setImmersive(true);
       await device.close();
@@ -136,6 +118,11 @@ void main() {
         true,
         false,
         true,
+      ]);
+      expect(calls.take(3).map((call) => call.arguments['showStatusBar']), [
+        true,
+        false,
+        false,
       ]);
     },
   );

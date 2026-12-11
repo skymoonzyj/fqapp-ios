@@ -1,5 +1,4 @@
-import 'dart:async';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,11 +6,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/player_page.dart';
-import 'package:fqapp/pages/listen_mode_page.dart';
-import 'package:fqapp/services/player_preferences.dart';
-import 'package:fqapp/services/audio_preferences.dart';
-import 'package:fqapp/services/system_playback_session.dart';
-import 'package:fqapp/widgets/video_player_chrome.dart';
 
 import 'support/controlled_player.dart';
 
@@ -32,241 +26,99 @@ void main() {
         );
   });
 
-  for (final pip in [false, true]) {
-    testWidgets('mounted iOS system stop releases once (PiP: $pip)', (
-      tester,
-    ) async {
-      final harness = await _mountIOS(tester);
-      try {
-        if (pip) await harness.startPiP(tester);
-        await _remote('stop');
-        await _flush(tester);
-        await _remote('stop');
-        await _flush(tester);
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
-        await _flush(tester);
-        expect(
-          harness.players.first.calls.where((call) => call == 'dispose'),
-          hasLength(1),
-        );
-        expect(
-          harness.players.first.calls.where((call) => call == 'released'),
-          hasLength(1),
-        );
-        expect(
-          tester
-              .widget<VideoPlayerChrome>(find.byType(VideoPlayerChrome))
-              .player,
-          isNull,
-        );
-        expect(SystemPlaybackRegistry.find('video:mounted-book'), isNull);
-        expect(find.byType(PlayerPage), findsOneWidget);
-      } finally {
-        await harness.close(tester);
-      }
+  testWidgets('legacy automatic PiP opt-in stays off while manual PiP works', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    SharedPreferences.setMockInitialValues({
+      'player_floating_window_enabled': true,
+      'player_picture_in_picture_auto_enter': true,
     });
-  }
+    const channel = MethodChannel('app/pip');
+    final calls = <MethodCall>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+      call,
+    ) async {
+      calls.add(call);
+      return true;
+    });
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _flush(tester);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        null,
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      debugDefaultTargetPlatformOverride = null;
+    });
+    final player = ControlledNativePlayer();
+    await tester.pumpWidget(
+      _app(store: ControlledReaderStore(), player: player),
+    );
+    await _flush(tester);
+    await _flush(tester);
+    expect(player.isPlaying, isTrue);
+    final updates = calls.where((call) => call.method == 'update');
+    expect(updates, isNotEmpty);
+    expect(updates.every((call) => call.arguments['auto'] == false), isTrue);
+    expect(calls.where((call) => call.method == 'enter'), isEmpty);
 
-  testWidgets(
-    'mounted iOS PiP completion transfers before releasing old host',
-    (tester) async {
-      final harness = await _mountIOS(tester);
-      try {
-        await harness.startPiP(tester);
-        harness.players.first.emitCompleted();
-        for (var i = 0; i < 8; i++) {
-          await _flush(tester);
-        }
-        expect(harness.players, hasLength(2));
-        expect(harness.events, contains('swap:2'));
-        expect(
-          harness.events.indexOf('swap:2'),
-          lessThan(harness.events.indexOf('release:1')),
-        );
-        expect(harness.events, isNot(contains('stopFloating')));
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
-        await _flush(tester);
-        final chrome = tester.widget<VideoPlayerChrome>(
-          find.byType(VideoPlayerChrome),
-        );
-        expect(chrome.currentIndex, 1);
-        expect(chrome.player, same(harness.players.last));
-        expect(find.byType(PlayerPage), findsOneWidget);
-      } finally {
-        await harness.close(tester);
-      }
-    },
-  );
+    await tester.tap(find.byKey(const ValueKey('player-pip-button')));
+    await _flush(tester);
+    expect(calls.last.method, 'enter');
+    expect(calls[calls.length - 2].method, 'update');
+    expect(calls[calls.length - 2].arguments['auto'], isFalse);
+    expect(player.isPlaying, isTrue);
+    expect(tester.takeException(), isNull);
+  });
 
-  for (final leavePage in [false, true]) {
-    testWidgets(
-      'iOS PiP keeps new owner while old dispose waits (leave: $leavePage)',
-      (tester) async {
-        final harness = await _mountIOS(tester);
-        final oldRelease = Completer<void>();
-        try {
-          await harness.startPiP(tester);
-          harness.players.first.releaseGate = oldRelease;
-          harness.players.first.emitCompleted();
-          for (var i = 0; i < 8; i++) {
-            await _flush(tester);
-          }
-          expect(harness.players, hasLength(2));
-          final incoming = harness.players.last;
-          final session =
-              SystemPlaybackRegistry.find('video:mounted-book')
-                  as RetainedPlaybackSession;
-          expect(session.player, same(incoming));
-          expect(harness.players.first.calls, contains('dispose'));
-          expect(harness.players.first.calls, isNot(contains('released')));
-          if (leavePage) {
-            tester.binding.handleAppLifecycleStateChanged(
-              AppLifecycleState.resumed,
-            );
-            await tester.pumpWidget(const SizedBox.shrink());
-            await _flush(tester);
-            expect(SystemPlaybackRegistry.find(session.id), same(session));
-            expect(session.player, same(incoming));
-            expect(session.index, 1);
-            expect(incoming.disposed, isFalse);
-            expect(incoming.playWhenReady, isTrue);
-          } else {
-            await _remote('stop');
-            for (var i = 0; i < 4; i++) {
-              await _flush(tester);
-            }
-            expect(incoming.disposed, isTrue);
-            expect(
-              incoming.calls.where((call) => call == 'dispose'),
-              hasLength(1),
-            );
-            expect(SystemPlaybackRegistry.find(session.id), isNull);
-          }
-          oldRelease.complete();
-          await session.settled;
-          expect(session.player, same(incoming));
-          expect(incoming.disposed, !leavePage);
-        } finally {
-          if (!oldRelease.isCompleted) oldRelease.complete();
-          await harness.close(tester);
-          // A failing ownership assertion must not leak its orphan fixture.
-          for (final player in harness.players) {
-            await player.dispose();
-          }
-        }
+  testWidgets('legacy floating opt-in cannot start a background window', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    SharedPreferences.setMockInitialValues({
+      'player_floating_window_enabled': true,
+      'player_picture_in_picture_auto_enter': false,
+    });
+    final nativeCalls = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('fqapp/native_player'),
+      (call) async {
+        nativeCalls.add(call.method);
+        if (call.method == 'allocateFloatingOwner') return 1;
+        if (call.method == 'canDrawOverlays') return true;
+        return null;
       },
     );
-  }
-
-  testWidgets('iOS foreground reload replaces the ended PiP session owner', (
-    tester,
-  ) async {
-    final harness = await _mountIOS(tester);
-    try {
-      await harness.startPiP(tester);
-      final previous =
-          SystemPlaybackRegistry.find('video:mounted-book')
-              as RetainedPlaybackSession;
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await _remote('fullscreen');
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
       await _flush(tester);
-      await _remote('next');
-      for (var i = 0; i < 8; i++) {
-        await _flush(tester);
-      }
-      expect(previous.closed, isTrue);
-      expect(harness.players.first.disposed, isTrue);
-      expect(harness.players.last.disposed, isFalse);
-      expect(SystemPlaybackRegistry.find(previous.id), isNull);
-      await harness.startPiP(tester);
-      final replacement =
-          SystemPlaybackRegistry.find(previous.id) as RetainedPlaybackSession;
-      expect(replacement, isNot(same(previous)));
-      expect(replacement.player, same(harness.players.last));
-      expect(replacement.index, 1);
-    } finally {
-      await harness.close(tester);
-    }
-  });
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      debugDefaultTargetPlatformOverride = null;
+    });
+    final player = _FloatingCapablePlayer();
+    await tester.pumpWidget(
+      _app(store: ControlledReaderStore(), player: player),
+    );
+    await _flush(tester);
+    expect(player.isPlaying, isTrue);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await _flush(tester);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await _flush(tester);
 
-  testWidgets('mounted iOS PiP failed transfer retains the old host', (
-    tester,
-  ) async {
-    final harness = await _mountIOS(tester);
-    try {
-      await harness.startPiP(tester);
-      harness.failSwap = true;
-      await _remote('next');
-      for (var i = 0; i < 8; i++) {
-        await _flush(tester);
-      }
-      expect(harness.players, hasLength(2));
-      expect(harness.players.first.disposed, isFalse);
-      expect(harness.players.last.disposed, isTrue);
-      expect(harness.events, isNot(contains('stopFloating')));
-      final session =
-          SystemPlaybackRegistry.find('video:mounted-book')
-              as RetainedPlaybackSession;
-      expect(session.error, isA<PlatformException>());
-      expect(session.player, same(harness.players.first));
-      harness.failSwap = false;
-      await _remote('next');
-      for (var i = 0; i < 8; i++) {
-        await _flush(tester);
-      }
-      expect(session.index, 1);
-      expect(harness.players.first.disposed, isTrue);
-    } finally {
-      await harness.close(tester);
+    expect(player.isPlaying, isFalse);
+    for (final method in [
+      'allocateFloatingOwner',
+      'canDrawOverlays',
+      'startFloating',
+      'showFloating',
+    ]) {
+      expect(nativeCalls, isNot(contains(method)));
     }
+    expect(tester.takeException(), isNull);
   });
-
-  testWidgets(
-    'iOS listening return hands pause and next back to mounted video',
-    (tester) async {
-      final harness = await _mountIOS(tester, shortSeries: true);
-      try {
-        tester
-            .widget<VideoPlayerChrome>(find.byType(VideoPlayerChrome))
-            .onOpenListenMode!();
-        for (var i = 0; i < 6; i++) {
-          await _flush(tester);
-        }
-        await tester.pump(const Duration(seconds: 1));
-        expect(find.byType(ListenModePage), findsOneWidget);
-        expect(harness.players, hasLength(2));
-        await tester.tap(find.byKey(const ValueKey('listen-page-back')));
-        for (var i = 0; i < 6; i++) {
-          await _flush(tester);
-        }
-        await tester.pump(const Duration(seconds: 1));
-        expect(harness.players.first.playWhenReady, isTrue);
-        await _remote('pause');
-        await _flush(tester);
-        expect(harness.players.first.playWhenReady, isFalse);
-        expect(harness.players[1].disposed, isTrue);
-        expect(SystemPlaybackRegistry.find('listen:mounted-book'), isNull);
-        await _remote('next');
-        for (var i = 0; i < 8; i++) {
-          await _flush(tester);
-        }
-        expect(
-          tester
-              .widget<VideoPlayerChrome>(find.byType(VideoPlayerChrome))
-              .currentIndex,
-          1,
-        );
-        expect(harness.players, hasLength(3));
-        expect(harness.players.last.playWhenReady, isTrue);
-      } finally {
-        await harness.close(tester);
-      }
-    },
-  );
 
   testWidgets(
     'visible Windows window autoplays while it has no keyboard focus',
@@ -341,6 +193,11 @@ void main() {
   });
 }
 
+class _FloatingCapablePlayer extends ControlledNativePlayer {
+  @override
+  int get playerId => 73;
+}
+
 Map<String, dynamic> _source(String id) => {
   'video_url': 'https://example.invalid/$id.mp4',
 };
@@ -368,113 +225,4 @@ Future<void> _flush(WidgetTester tester) async {
   await tester.runAsync(() => Future<void>.delayed(Duration.zero));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 16));
-}
-
-class _MountedPlayer extends ControlledNativePlayer {
-  _MountedPlayer(this.id, this.events);
-  final int id;
-  final List<String> events;
-  @override
-  int? get playerId => isCreated ? id : null;
-  @override
-  Future<void> dispose() {
-    if (!disposed) events.add('release:$id');
-    return super.dispose();
-  }
-}
-
-class _Harness {
-  final players = <_MountedPlayer>[];
-  final events = <String>[];
-  bool failSwap = false;
-  Future<void> close(WidgetTester tester) async {
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    await tester.pumpWidget(const SizedBox.shrink());
-    await SystemPlaybackRegistry.closeAll();
-    await _flush(tester);
-    await tester.binding.setSurfaceSize(null);
-    debugDefaultTargetPlatformOverride = null;
-    PlayerPreferences.resetFloatingWindowForTest();
-  }
-
-  _MountedPlayer create() {
-    final player = _MountedPlayer(players.length + 1, events);
-    players.add(player);
-    return player;
-  }
-
-  Future<void> startPiP(WidgetTester tester) async {
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-    for (var i = 0; i < 4; i++) {
-      await _flush(tester);
-    }
-    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-    await _flush(tester);
-    expect(events, contains('startFloating'));
-  }
-}
-
-Future<_Harness> _mountIOS(
-  WidgetTester tester, {
-  bool shortSeries = false,
-}) async {
-  debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-  PlayerPreferences.resetFloatingWindowForTest();
-  AudioPreferences.instance.resetForTest();
-  SharedPreferences.setMockInitialValues({
-    'player_floating_window_enabled': true,
-  });
-  tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-  await tester.binding.setSurfaceSize(const Size(400, 800));
-  final harness = _Harness();
-  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-      .setMockMethodCallHandler(const MethodChannel('fqapp/native_player'), (
-        call,
-      ) async {
-        if (call.method == 'canDrawOverlays') return true;
-        if (call.method == 'swapFloatingPlayer') {
-          harness.events.add('swap:${(call.arguments as Map)['playerId']}');
-          if (harness.failSwap) {
-            throw PlatformException(code: 'pip_swap_failed');
-          }
-        } else {
-          harness.events.add(call.method);
-        }
-        return null;
-      });
-  await tester.pumpWidget(
-    MaterialApp(
-      home: PlayerPage(
-        bookId: 'mounted-book',
-        title: 'Mounted',
-        shortSeries: shortSeries,
-        eps: [
-          Chapter(itemId: '1', title: 'First', volumeName: ''),
-          Chapter(itemId: '2', title: 'Second', volumeName: ''),
-        ],
-        startIndex: 0,
-        historyStore: ControlledReaderStore(),
-        contentLoader: (chapter) async => _source(chapter.itemId),
-        playerFactory: harness.create,
-      ),
-    ),
-  );
-  for (var i = 0; i < 5; i++) {
-    await _flush(tester);
-  }
-  expect(harness.players.first.playWhenReady, isTrue);
-  return harness;
-}
-
-Future<void> _remote(String action) async {
-  final done = Completer<void>();
-  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-      .handlePlatformMessage(
-        'fqapp/native_player',
-        const StandardMethodCodec().encodeMethodCall(
-          MethodCall('onNotificationAction', {'action': action}),
-        ),
-        (_) => done.complete(),
-      );
-  await done.future;
 }

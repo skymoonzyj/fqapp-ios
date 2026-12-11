@@ -1,27 +1,41 @@
-import 'dart:async';
-import 'dart:collection';
+// 日志查看页（fqapp 专有功能，上游没有对应页面）。
+//
+// Two presentations, one log pipeline. Classic restores the pre-#291 settings
+// AppBar from fqapp-backup@f329399 with a Material overflow action and
+// `HomeStateView` empty states; archive keeps the Wenku8 rev ebcd7f1 shell
+// (`SettingsArchivePage`, glass action, `ContentNotice`). The body reserves the
+// header height in both: the classic feature shell paints its opaque AppBar
+// over the body, so status bar + toolbar clearance is exactly what the archive
+// masthead needs too.
+//
+// The fqapp log toolbar, filter sheet, export pipeline and the
+// frozen-list/follow behaviour are unchanged.
 
-import 'package:flutter/material.dart';
+import 'dart:async';
+
+import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../services/app_log.dart';
+import '../services/logging/log_export.dart';
+import '../services/logging/log_viewer_controller.dart';
 import '../services/book_txt_export.dart';
 import '../services/playlet_share.dart';
+import '../widgets/app_ui/app_ui_scope.dart';
+import '../widgets/home/home_design.dart';
+import '../widgets/home/home_sheet.dart';
 import '../widgets/logs/log_entry_card.dart';
 import '../widgets/logs/log_filter_sheet.dart';
-
-enum _LogSource {
-  app('应用'),
-  rust('核心');
-
-  const _LogSource(this.label);
-  final String label;
-}
+import '../widgets/logs/log_viewer_chrome.dart';
+import '../widgets/settings/settings_adaptive.dart';
+import '../widgets/settings/settings_archive_page.dart';
+import '../widgets/settings/settings_widgets.dart';
+import '../widgets/wenku/wenku_ui.dart';
 
 enum _LogAction { copy, exportVisible, exportAll, exportBoth, share, clear }
-
-typedef _EntrySignature = (DateTime, LogLevel, String, String);
 
 // Note: 查看历史时冻结列表，导出复用 TXT 通道；见本地
 // .agents/notes/implemented/feature/2026-10-12-log-viewer-redesign.md。
@@ -39,38 +53,26 @@ class _LogViewerPageState extends State<LogViewerPage>
     with WidgetsBindingObserver {
   final _scrollController = ScrollController();
   final _searchController = TextEditingController();
-  final _pendingEntries = HashSet<LogEntry>.identity();
-  _LogSource _source = _LogSource.app;
-  LogFilterSelection _filters = const LogFilterSelection();
-  String _query = '';
-  bool _playerOnly = false;
-  bool _following = true;
-  bool _active = true;
+  late final LogViewerController _logs;
   bool _exporting = false;
-  bool _rustLoading = false;
-  int _sourceGeneration = 0;
-  List<LogEntry> _entries = const [];
-  List<LogEntry> _displayEntries = const [];
-  List<LogEntry> _rustEntries = const [];
-  String? _rustText;
-  Timer? _rustTimer;
-  Timer? _expiryTimer;
 
   @override
   void initState() {
     super.initState();
+    _logs = LogViewerController(rustRefresh: LogViewerPage.rustRefresh);
+    _logs.addListener(_onLogsChanged);
     WidgetsBinding.instance.addObserver(this);
-    AppLog.instance.revision.addListener(_onAppChanged);
-    _entries = AppLog.instance.entries;
-    _displayEntries = _entries;
+  }
+
+  void _onLogsChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    AppLog.instance.revision.removeListener(_onAppChanged);
-    _rustTimer?.cancel();
-    _expiryTimer?.cancel();
+    _logs.removeListener(_onLogsChanged);
+    _logs.dispose();
     _searchController.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -78,162 +80,19 @@ class _LogViewerPageState extends State<LogViewerPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _active = state == AppLifecycleState.resumed;
-    _updateRustPolling();
-    if (_active) {
-      _onAppChanged();
-      _scheduleExpiry();
-    } else {
-      _expiryTimer?.cancel();
-    }
+    _logs.setActive(state == AppLifecycleState.resumed);
   }
 
-  bool _matches(LogEntry entry) {
-    if (_filters.level != null && entry.level != _filters.level) return false;
-    if (_playerOnly && entry.tag != 'player-load') return false;
-    final window = _filters.timeWindow;
-    if (window != null &&
-        !entry.time.isAfter(DateTime.now().subtract(window))) {
-      return false;
-    }
-    final query = _query.trim().toLowerCase();
-    return query.isEmpty ||
-        entry.tag.toLowerCase().contains(query) ||
-        entry.message.toLowerCase().contains(query);
-  }
-
-  void _onAppChanged() {
-    if (_active && _source == _LogSource.app) {
-      _acceptEntries(AppLog.instance.entries);
-    }
-  }
-
-  void _acceptEntries(List<LogEntry> next) {
-    final previous = HashSet<LogEntry>.identity()..addAll(_entries);
-    setState(() {
-      if (!_following) {
-        // Length alone misses new entries when the ring buffer is already full.
-        _pendingEntries.retainAll(next);
-        _pendingEntries.removeWhere((entry) => !_matches(entry));
-        _pendingEntries.addAll(
-          next.where((entry) => !previous.contains(entry) && _matches(entry)),
-        );
-      }
-      _entries = next;
-      if (_following) _refreshDisplay();
-    });
-  }
-
-  void _refreshDisplay() {
-    _displayEntries = _entries.where(_matches).toList();
-    _pendingEntries.clear();
-    _scheduleExpiry();
-  }
-
-  void _scheduleExpiry() {
-    _expiryTimer?.cancel();
-    final window = _filters.timeWindow;
-    if (!_active || !_following || window == null || _displayEntries.isEmpty) {
-      return;
-    }
-    final oldest = _displayEntries
-        .map((entry) => entry.time)
-        .reduce((a, b) => a.isBefore(b) ? a : b);
-    final delay = oldest.add(window).difference(DateTime.now());
-    _expiryTimer = Timer(
-      delay.isNegative
-          ? Duration.zero
-          : delay + const Duration(milliseconds: 1),
-      () {
-        if (mounted) setState(_refreshDisplay);
-      },
-    );
-  }
-
-  void _changeFilters(VoidCallback change) {
-    setState(() {
-      change();
-      _refreshDisplay();
-    });
+  void _selectSource(LogSource source) {
+    if (_logs.source == source) return;
+    _logs.selectSource(source);
     _jumpToLatest();
   }
 
-  void _selectSource(_LogSource source) {
-    if (_source == source) return;
-    ++_sourceGeneration;
-    setState(() {
-      _source = source;
-      if (source == _LogSource.rust) _playerOnly = false;
-      _entries = source == _LogSource.app
-          ? AppLog.instance.entries
-          : _rustEntries;
-      _following = true;
-      _refreshDisplay();
-    });
-    _updateRustPolling();
-    _jumpToLatest();
-  }
-
-  void _updateRustPolling() {
-    _rustTimer?.cancel();
-    _rustTimer = null;
-    if (!_active || _source != _LogSource.rust) return;
-    unawaited(_loadRust());
-    _rustTimer = Timer.periodic(
-      LogViewerPage.rustRefresh,
-      (_) => unawaited(_loadRust()),
-    );
-  }
-
-  Future<void> _loadRust() async {
-    if (_rustLoading) return;
-    final generation = _sourceGeneration;
-    _rustLoading = true;
-    try {
-      final text = await RustLogSource.read();
-      if (!mounted || !_active || generation != _sourceGeneration) return;
-      if (text == _rustText) return;
-      _rustText = text;
-      final lines = text?.split('\n') ?? <String>[];
-      // A file terminator is not a stack-trace continuation. Keeping it would
-      // change the last entry's identity when the next line arrives.
-      while (lines.isNotEmpty && lines.last.isEmpty) {
-        lines.removeLast();
-      }
-      final parsed = AppLog.parseLogLines(lines);
-      // Reuse unchanged entries so polling preserves expanded rows and does not
-      // report the whole file as new. Queues distinguish identical log lines.
-      final previous = <_EntrySignature, Queue<LogEntry>>{};
-      _EntrySignature signature(LogEntry e) =>
-          (e.time, e.level, e.tag, e.message);
-      for (final entry in _rustEntries) {
-        previous.putIfAbsent(signature(entry), Queue.new).add(entry);
-      }
-      _rustEntries = [
-        for (final entry in parsed)
-          if (previous[signature(entry)] case final queue?
-              when queue.isNotEmpty)
-            queue.removeFirst()
-          else
-            entry,
-      ];
-      _acceptEntries(_rustEntries);
-    } finally {
-      _rustLoading = false;
-    }
-  }
-
-  void _pauseFollowing() {
-    if (!_following) return;
-    setState(() => _following = false);
-    _expiryTimer?.cancel();
-  }
+  void _pauseFollowing() => _logs.pauseFollowing();
 
   void _followLatest() {
-    setState(() {
-      _following = true;
-      _refreshDisplay();
-    });
+    _logs.followLatest();
     _jumpToLatest();
   }
 
@@ -279,77 +138,23 @@ class _LogViewerPageState extends State<LogViewerPage>
 
   Future<void> _export(
     List<LogEntry> entries,
-    _LogSource source, {
+    LogSource source, {
     required bool all,
   }) async {
     if (_exporting || entries.isEmpty) return;
+    final snapshot = LogExportSnapshot(
+      source: source,
+      entries: entries,
+      time: DateTime.now(),
+    );
     setState(() => _exporting = true);
-    final now = DateTime.now();
     try {
       final target = await widget.exportSink.saveText(
-        fileName: 'fqapp-${source.name}-logs-${now.microsecondsSinceEpoch}.txt',
-        text:
-            'fqapp ${source.label}日志\n'
-            '导出时间：${now.toIso8601String()}\n'
-            '范围：${all ? '当前来源全部可用日志' : '当前筛选结果'}\n'
-            '共 ${entries.length} 条\n\n${formatLogLines(entries)}',
+        fileName: snapshot.fileName,
+        text: snapshot.text(all: all),
       );
       _message(
-        '已导出 ${entries.length} 条${target.isPublic ? '' : '到应用目录'}：${target.path}',
-      );
-    } on ExportWriteException catch (error) {
-      _message('导出失败：${error.message}');
-    } catch (_) {
-      _message('导出失败，请重试');
-    } finally {
-      if (mounted) setState(() => _exporting = false);
-    }
-  }
-
-  Future<List<LogEntry>?> _readRustForExport() async {
-    final text = await RustLogSource.read();
-    if (text == null) return null;
-    final lines = text.split('\n');
-    while (lines.isNotEmpty && lines.last.isEmpty) {
-      lines.removeLast();
-    }
-    return AppLog.parseLogLines(lines);
-  }
-
-  Future<void> _exportBoth(List<LogEntry> appEntries) async {
-    if (_exporting) return;
-    setState(() => _exporting = true);
-    final now = DateTime.now();
-    try {
-      // Read the core file at export time: the page may be showing the
-      // application source, so the polling cache may not be warm.
-      final rustEntries = await _readRustForExport();
-      if (!mounted) return;
-      if (appEntries.isEmpty && (rustEntries == null || rustEntries.isEmpty)) {
-        _message(
-          rustEntries == null ? '应用暂无日志，核心日志未获取（文件不存在或读取失败）' : '暂无可导出的应用或核心日志',
-        );
-        return;
-      }
-      final coreSummary = rustEntries == null
-          ? '未获取（文件不存在或读取失败）'
-          : '${rustEntries.length} 条';
-      final text =
-          'fqapp 应用 + 核心日志\n'
-          '导出时间：${now.toIso8601String()}\n'
-          '范围：应用与核心全部可用日志，不受筛选影响\n'
-          '应用日志：${appEntries.length} 条\n'
-          '核心日志：$coreSummary\n\n'
-          '===== 应用日志 =====\n'
-          '${formatLogLines(appEntries)}\n\n'
-          '===== 核心日志 =====\n'
-          '${rustEntries == null ? coreSummary : formatLogLines(rustEntries)}\n';
-      final target = await widget.exportSink.saveText(
-        fileName: 'fqapp-all-logs-${now.microsecondsSinceEpoch}.txt',
-        text: text,
-      );
-      _message(
-        '已导出应用 ${appEntries.length} 条 + 核心 $coreSummary'
+        '已导出 ${snapshot.entries.length} 条'
         '${target.isPublic ? '' : '到应用目录'}：${target.path}',
       );
     } on ExportWriteException catch (error) {
@@ -361,7 +166,42 @@ class _LogViewerPageState extends State<LogViewerPage>
     }
   }
 
-  Future<void> _share(List<LogEntry> entries, _LogSource source) async {
+  Future<void> _exportBoth(List<LogEntry> appEntries) async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
+    final now = DateTime.now();
+    try {
+      final rustEntries = await RustLogSource.readEntries();
+      if (!mounted) return;
+      final snapshot = CombinedLogExportSnapshot(
+        appEntries: appEntries,
+        rustEntries: rustEntries,
+        time: now,
+      );
+      if (snapshot.isEmpty) {
+        _message(
+          rustEntries == null ? '应用暂无日志，核心日志未获取（文件不存在或读取失败）' : '暂无可导出的应用或核心日志',
+        );
+        return;
+      }
+      final target = await widget.exportSink.saveText(
+        fileName: snapshot.fileName,
+        text: snapshot.text,
+      );
+      _message(
+        '已导出应用 ${snapshot.appEntries.length} 条 + 核心 ${snapshot.coreSummary}'
+        '${target.isPublic ? '' : '到应用目录'}：${target.path}',
+      );
+    } on ExportWriteException catch (error) {
+      _message('导出失败：${error.message}');
+    } catch (_) {
+      _message('导出失败，请重试');
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  Future<void> _share(List<LogEntry> entries, LogSource source) async {
     final text = formatLogLines(entries, maxLines: 500);
     // Large stacks can exceed Android's Intent size even below the entry cap.
     if (text.length > 100000) {
@@ -379,80 +219,62 @@ class _LogViewerPageState extends State<LogViewerPage>
     FocusManager.instance.primaryFocus?.unfocus();
     // Freeze both the count and payload when opening the menu, so incoming logs
     // cannot silently change what the user chose to copy/export.
-    final visible = List<LogEntry>.of(_displayEntries);
-    final all = List<LogEntry>.of(_entries);
+    final visible = List<LogEntry>.of(_logs.displayEntries);
+    final all = List<LogEntry>.of(_logs.entries);
     final appAll = List<LogEntry>.of(AppLog.instance.entries);
-    final source = _source;
-    final action = await showModalBottomSheet<_LogAction>(
+    final source = _logs.source;
+    final action = await showHomeSheet<_LogAction>(
       context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (context) => SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.only(bottom: 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                title: Text('${source.label}日志'),
-                subtitle: const Text('导出为 TXT 文件，保留完整内容'),
-              ),
-              _actionTile(
-                context,
-                _LogAction.copy,
-                Icons.copy_outlined,
-                '复制筛选结果',
-                '${visible.length} 条 · 当前查看的结果',
-                enabled: visible.isNotEmpty,
-              ),
-              _actionTile(
-                context,
-                _LogAction.exportVisible,
-                Icons.download_outlined,
-                '导出筛选结果',
-                '${visible.length} 条 · 保存为 TXT',
-                enabled: visible.isNotEmpty && !_exporting,
-              ),
-              _actionTile(
-                context,
-                _LogAction.exportAll,
-                Icons.file_download_outlined,
-                '导出全部',
-                '${all.length} 条 · 当前来源，不受筛选影响',
-                enabled: all.isNotEmpty && !_exporting,
-              ),
-              _actionTile(
-                context,
-                _LogAction.exportBoth,
-                Icons.library_books_outlined,
-                '导出应用 + 核心',
-                '应用 ${appAll.length} 条 + 核心日志 · 导出前读取最新内容',
-                // The core may have logs even if its tab has never been opened.
-                enabled: !_exporting,
-              ),
-              _actionTile(
-                context,
-                _LogAction.share,
-                Icons.share_outlined,
-                '分享筛选结果',
-                visible.length > 500
-                    ? '仅分享最近 500 条，完整内容请导出 TXT'
-                    : '${visible.length} 条 · 系统分享',
-                enabled: visible.isNotEmpty,
-              ),
-              const Divider(),
-              _actionTile(
-                context,
-                _LogAction.clear,
-                Icons.delete_outline,
-                '清空当前视图',
-                source == _LogSource.app ? '保留已保存的日志文件' : '核心日志由服务维护，不支持清空',
-                enabled: source == _LogSource.app && all.isNotEmpty,
-              ),
-            ],
-          ),
+      title: '${source.label}日志',
+      children: [
+        _sheetHint('导出为 TXT 文件，保留完整内容'),
+        _actionRow(
+          _LogAction.copy,
+          LucideIcons.copy,
+          '复制筛选结果',
+          '${visible.length} 条 · 当前查看的结果',
+          enabled: visible.isNotEmpty,
         ),
-      ),
+        _actionRow(
+          _LogAction.exportVisible,
+          LucideIcons.download,
+          '导出筛选结果',
+          '${visible.length} 条 · 保存为 TXT',
+          enabled: visible.isNotEmpty && !_exporting,
+        ),
+        _actionRow(
+          _LogAction.exportAll,
+          LucideIcons.file_down,
+          '导出全部',
+          '${all.length} 条 · 当前来源，不受筛选影响',
+          enabled: all.isNotEmpty && !_exporting,
+        ),
+        _actionRow(
+          _LogAction.exportBoth,
+          LucideIcons.files,
+          '导出应用 + 核心',
+          '应用 ${appAll.length} 条 + 核心日志 · 导出前读取最新内容',
+          // The core may have logs even if its tab has never been opened.
+          enabled: !_exporting,
+        ),
+        _actionRow(
+          _LogAction.share,
+          LucideIcons.share_2,
+          '分享筛选结果',
+          visible.length > 500
+              ? '仅分享最近 500 条，完整内容请导出 TXT'
+              : '${visible.length} 条 · 系统分享',
+          enabled: visible.isNotEmpty,
+        ),
+        Divider(height: 17, color: HomePalette.of(context).line),
+        _actionRow(
+          _LogAction.clear,
+          LucideIcons.trash,
+          '清空当前视图',
+          source == LogSource.app ? '保留已保存的日志文件' : '核心日志由服务维护，不支持清空',
+          enabled: source == LogSource.app && all.isNotEmpty,
+        ),
+      ],
     );
     if (!mounted || action == null) return;
     switch (action) {
@@ -471,18 +293,26 @@ class _LogViewerPageState extends State<LogViewerPage>
     }
   }
 
-  Widget _actionTile(
-    BuildContext context,
+  Widget _sheetHint(String text) {
+    final palette = HomePalette.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Text(text, style: TextStyle(fontSize: 12.5, color: palette.muted)),
+    );
+  }
+
+  Widget _actionRow(
     _LogAction action,
     IconData icon,
     String title,
     String subtitle, {
     required bool enabled,
-  }) => ListTile(
-    leading: Icon(icon),
-    title: Text(title),
-    subtitle: Text(subtitle),
+  }) => SettingsRow(
+    icon: icon,
+    title: title,
+    subtitle: subtitle,
     enabled: enabled,
+    showChevron: false,
     onTap: enabled ? () => Navigator.pop(context, action) : null,
   );
 
@@ -505,253 +335,146 @@ class _LogViewerPageState extends State<LogViewerPage>
       ),
     );
     if (confirmed != true || !mounted) return;
-    AppLog.instance.clear();
-    // Clearing is explicit even while the list is paused.
-    setState(_refreshDisplay);
+    _logs.clearAppView();
   }
 
   Future<void> _pickFilters() async {
     FocusManager.instance.primaryFocus?.unfocus();
-    final result = await showModalBottomSheet<LogFilterSelection>(
+    final result = await showHomeSheet<LogFilterSelection>(
       context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (_) => LogFilterSheet(initial: _filters),
+      title: '筛选日志',
+      children: [LogFilterSheet(initial: _logs.filters)],
     );
     if (!mounted || result == null) return;
-    _changeFilters(() => _filters = result);
+    _logs.setFilters(result);
+    _jumpToLatest();
+  }
+
+  void _togglePlayerOnly(bool selected) {
+    _logs.setPlayerOnly(selected);
+    _jumpToLatest();
+  }
+
+  void _clearLevel() {
+    _logs.setFilters(LogFilterSelection(timeWindow: _logs.filters.timeWindow));
+    _jumpToLatest();
+  }
+
+  void _clearTimeWindow() {
+    _logs.setFilters(LogFilterSelection(level: _logs.filters.level));
+    _jumpToLatest();
+  }
+
+  void _changeQuery(String value) {
+    _logs.setQuery(value);
+    _jumpToLatest();
   }
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
+    final palette = HomePalette.of(context);
+    final displayEntries = _logs.displayEntries;
     final indices = <Key, int>{
-      for (var i = 0; i < _displayEntries.length; i++)
-        ObjectKey(_displayEntries[i]): _displayEntries.length - 1 - i,
+      for (var i = 0; i < displayEntries.length; i++)
+        ObjectKey(displayEntries[i]): displayEntries.length - 1 - i,
     };
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('日志'),
-        actions: [
+    final classic = AppUiScope.isClassic(context);
+    return SettingsArchivePage(
+      title: '日志',
+      code: 'SYSTEM / LOGS',
+      actions: [
+        if (classic)
           IconButton(
             tooltip: '日志操作',
+            icon: const Icon(LucideIcons.ellipsis),
             onPressed: _exporting ? null : _showActions,
-            icon: const Icon(Icons.more_horiz),
+          )
+        else
+          GlassIconButton(
+            icon: CupertinoIcons.ellipsis,
+            label: '日志操作',
+            onPressed: _exporting ? null : _showActions,
           ),
-        ],
-      ),
-      body: SafeArea(
-        top: false,
-        child: Column(
-          children: [
-            _buildToolbar(),
-            if (_exporting) const LinearProgressIndicator(minHeight: 2),
-            Expanded(
-              child: _displayEntries.isEmpty
-                  ? _buildEmpty()
-                  : NotificationListener<ScrollNotification>(
-                      onNotification: _onScroll,
-                      child: ListView.builder(
-                        key: const ValueKey('log-list'),
-                        controller: _scrollController,
-                        reverse: true,
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        itemCount: _displayEntries.length,
-                        findChildIndexCallback: (key) => indices[key],
-                        itemBuilder: (context, index) {
-                          final entry =
-                              _displayEntries[_displayEntries.length -
-                                  1 -
-                                  index];
-                          return LogEntryCard(
-                            key: ObjectKey(entry),
-                            entry: entry,
-                            onCopy: () => _copy([entry]),
-                          );
-                        },
-                      ),
-                    ),
-            ),
-            Container(
-              decoration: BoxDecoration(
-                color: colors.surface,
-                border: Border(top: BorderSide(color: colors.outlineVariant)),
-              ),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      '${_displayEntries.length} 条${_following ? '' : ' · 已暂停'}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                        color: colors.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                  TextButton.icon(
-                    onPressed: _following ? _pauseFollowing : _followLatest,
-                    icon: Icon(
-                      _following ? Icons.pause : Icons.arrow_downward,
-                      size: 18,
-                    ),
-                    label: Text(
-                      _following
-                          ? '实时跟随'
-                          : _pendingEntries.isEmpty
-                          ? '回到最新'
-                          : '新增 ${_pendingEntries.length} 条',
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildToolbar() {
-    final colors = Theme.of(context).colorScheme;
-    final filterCount =
-        (_filters.level == null ? 0 : 1) +
-        (_filters.timeWindow == null ? 0 : 1);
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 4, 12, 4),
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _searchController,
-                  onChanged: (value) => _changeFilters(() => _query = value),
-                  decoration: InputDecoration(
-                    hintText: '搜索标签或内容',
-                    filled: true,
-                    fillColor: colors.surfaceContainerLow,
-                    isDense: true,
-                    prefixIcon: const Icon(Icons.search, size: 20),
-                    suffixIcon: _query.isEmpty
-                        ? null
-                        : IconButton(
-                            tooltip: '清除搜索',
-                            icon: const Icon(Icons.close, size: 18),
-                            onPressed: () {
-                              _searchController.clear();
-                              _changeFilters(() => _query = '');
-                            },
-                          ),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide.none,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              IconButton.filledTonal(
-                tooltip: '筛选日志',
-                onPressed: _pickFilters,
-                icon: Badge(
-                  isLabelVisible: filterCount > 0,
-                  label: Text('$filterCount'),
-                  child: const Icon(Icons.tune, size: 20),
-                ),
-              ),
-            ],
-          ),
-        ),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Row(
-            children: [
-              for (final source in _LogSource.values)
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ChoiceChip(
-                    label: Text(source.label),
-                    selected: _source == source,
-                    showCheckmark: false,
-                    onSelected: (_) => _selectSource(source),
-                  ),
-                ),
-              FilterChip(
-                label: const Text('播放诊断'),
-                selected: _playerOnly,
-                onSelected: (selected) {
-                  if (selected) _selectSource(_LogSource.app);
-                  _changeFilters(() => _playerOnly = selected);
-                },
-              ),
-              if (_filters.level case final level?) ...[
-                const SizedBox(width: 8),
-                InputChip(
-                  label: Text(level.label),
-                  onDeleted: () => _changeFilters(
-                    () => _filters = LogFilterSelection(
-                      timeWindow: _filters.timeWindow,
-                    ),
-                  ),
-                ),
-              ],
-              if (_filters.timeWindow case final window?) ...[
-                const SizedBox(width: 8),
-                InputChip(
-                  label: Text(logTimeWindowLabel(window)),
-                  onDeleted: () => _changeFilters(
-                    () => _filters = LogFilterSelection(level: _filters.level),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
       ],
+      child: Padding(
+        // The archive header floats above the body; the log toolbar is the
+        // page's first row, so reserve its height (fqapp used an AppBar here).
+        padding: EdgeInsets.only(
+          top: MediaQuery.paddingOf(context).top + FrostedHeader.toolbarHeight,
+        ),
+        child: SafeArea(
+          top: false,
+          child: Column(
+            children: [
+              LogToolbar(
+                controller: _searchController,
+                query: _logs.query,
+                source: _logs.source,
+                playerOnly: _logs.playerOnly,
+                filters: _logs.filters,
+                onQueryChanged: _changeQuery,
+                onPickFilters: _pickFilters,
+                onSelectSource: _selectSource,
+                onTogglePlayerOnly: _togglePlayerOnly,
+                onClearLevel: _clearLevel,
+                onClearTimeWindow: _clearTimeWindow,
+              ),
+              if (_exporting)
+                LinearProgressIndicator(
+                  minHeight: 2,
+                  color: palette.accentText,
+                  backgroundColor: palette.line,
+                ),
+              Expanded(
+                child: displayEntries.isEmpty
+                    ? _buildEmpty()
+                    : NotificationListener<ScrollNotification>(
+                        onNotification: _onScroll,
+                        child: ListView.builder(
+                          key: const ValueKey('log-list'),
+                          controller: _scrollController,
+                          reverse: true,
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          itemCount: displayEntries.length,
+                          findChildIndexCallback: (key) => indices[key],
+                          itemBuilder: (context, index) {
+                            final entry =
+                                displayEntries[displayEntries.length -
+                                    1 -
+                                    index];
+                            return LogEntryCard(
+                              key: ObjectKey(entry),
+                              entry: entry,
+                              onCopy: () => _copy([entry]),
+                            );
+                          },
+                        ),
+                      ),
+              ),
+              LogFollowBar(
+                count: displayEntries.length,
+                following: _logs.following,
+                pendingCount: _logs.pendingCount,
+                onToggle: _logs.following ? _pauseFollowing : _followLatest,
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
   Widget _buildEmpty() {
-    final theme = Theme.of(context);
-    final filtered =
-        _query.trim().isNotEmpty ||
-        _playerOnly ||
-        _filters.level != null ||
-        _filters.timeWindow != null;
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              filtered ? Icons.search_off : Icons.receipt_long_outlined,
-              size: 40,
-              color: theme.colorScheme.outline,
-            ),
-            const SizedBox(height: 12),
-            Text(
-              filtered
-                  ? '没有匹配的日志'
-                  : _source == _LogSource.app
-                  ? '暂无日志'
-                  : '暂无核心日志',
-              style: theme.textTheme.titleSmall,
-            ),
-            const SizedBox(height: 6),
-            Text(
-              filtered ? '试试其他关键词，或调整筛选条件' : '运行应用后，日志会显示在这里',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ],
-        ),
-      ),
+    final filtered = _logs.hasFilters;
+    return SettingsNotice(
+      icon: filtered ? CupertinoIcons.search : CupertinoIcons.doc_plaintext,
+      classicIcon: filtered ? LucideIcons.search : LucideIcons.file_text,
+      title: filtered
+          ? '没有匹配的日志'
+          : _logs.source == LogSource.app
+          ? '暂无日志'
+          : '暂无核心日志',
+      message: filtered ? '试试其他关键词，或调整筛选条件' : '运行应用后，日志会显示在这里',
     );
   }
 }

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:fqapp/services/reader_tap_zones.dart';
@@ -66,11 +66,21 @@ void main() {
     expect(await pending, oneHandReaderTapZones);
   });
 
+  testWidgets('fullscreen preset turns every cell but the center into next '
+      'page', (tester) async {
+    final pending = await openEditor(tester, defaultReaderTapZones);
+    await tester.tap(find.text('全屏翻页'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    expect(await pending, fullscreenReaderTapZones);
+  });
+
   testWidgets('closing without 完成 discards the edits', (tester) async {
     final pending = await openEditor(tester, defaultReaderTapZones);
     await tester.tap(find.text('单手模式'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byIcon(Icons.close));
+    await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
     expect(await pending, isNull);
   });

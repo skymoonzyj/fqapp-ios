@@ -1,86 +1,186 @@
-import 'package:flutter/material.dart';
-import 'package:flutter_lucide/flutter_lucide.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../models/media_item.dart';
 import '../home/home_design.dart';
 
+/// One row of the 目录 preview.
+///
+/// Mockup: 9dp vertical padding, a 1px separator, 13dp text, `已读` on muted
+/// rows before the saved chapter and `读到这里` on the accent current row.
 class DetailChapterRow extends StatelessWidget {
   final Chapter chapter;
-  final int index;
   final bool current;
+
+  /// A chapter the reader has already finished (before the current one).
+  final bool read;
   final bool divider;
+  final bool cardStyle;
   final VoidCallback onTap;
 
   const DetailChapterRow({
     super.key,
     required this.chapter,
-    required this.index,
     required this.onTap,
     this.current = false,
+    this.read = false,
     this.divider = true,
+    this.cardStyle = false,
   });
 
   @override
   Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
+    final label = current ? '读到这里' : (read ? '已读' : null);
+    if (cardStyle) {
+      return Semantics(
+        selected: current,
+        button: true,
+        label: '${chapter.title}${current ? '，上次阅读' : ''}',
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: onTap,
+            splashColor: palette.accentText.withValues(alpha: 0.08),
+            child: ExcludeSemantics(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 12,
+                      ),
+                      child: Row(
+                        children: [
+                          if (current) ...[
+                            Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(
+                                color: palette.accentText,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                          ],
+                          Expanded(
+                            child: Text(
+                              chapter.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: read ? palette.muted : palette.ink,
+                                fontSize: 14,
+                                fontWeight: current
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                height: 1.35,
+                              ),
+                            ),
+                          ),
+                          if (label != null) ...[
+                            const SizedBox(width: 12),
+                            if (current)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: palette.eink
+                                      ? palette.surface
+                                      : palette.accentText.withValues(
+                                          alpha: palette.dark ? 0.16 : 0.08,
+                                        ),
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: palette.eink
+                                      ? Border.all(
+                                          color: palette.ink,
+                                          width: 0.6,
+                                        )
+                                      : null,
+                                ),
+                                child: Text(
+                                  label,
+                                  style: TextStyle(
+                                    color: palette.accentText,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w500,
+                                    height: 1.35,
+                                  ),
+                                ),
+                              )
+                            else
+                              Text(
+                                label,
+                                style: TextStyle(
+                                  color: palette.muted,
+                                  fontSize: 12,
+                                  height: 1.35,
+                                ),
+                              ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (divider)
+                    Divider(
+                      height: 1,
+                      indent: 16,
+                      endIndent: 16,
+                      color: palette.line,
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     return Semantics(
       selected: current,
       child: HomePressable(
         semanticLabel: '${chapter.title}${current ? '，上次阅读' : ''}',
         onTap: onTap,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(4),
         child: ExcludeSemantics(
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 17),
+            padding: const EdgeInsets.symmetric(vertical: 9),
             decoration: BoxDecoration(
-              color: current
-                  ? HomePalette.accent.withValues(alpha: 0.065)
-                  : null,
               border: divider
                   ? Border(bottom: BorderSide(color: palette.line))
                   : null,
             ),
             child: Row(
               children: [
-                SizedBox(
-                  width: 36,
-                  child: current
-                      ? Icon(
-                          LucideIcons.book_open,
-                          color: palette.accentText,
-                          size: 20,
-                        )
-                      : Text(
-                          (index + 1).toString().padLeft(2, '0'),
-                          textAlign: TextAlign.center,
-                          // This is a decorative ordinal; the full, scalable
-                          // chapter title carries the accessible information.
-                          textScaler: TextScaler.noScaling,
-                          style: TextStyle(
-                            color: palette.muted.withValues(alpha: 0.7),
-                            fontSize: 12,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                ),
-                const SizedBox(width: 10),
                 Expanded(
                   child: Text(
                     chapter.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: current ? palette.accentText : palette.ink,
-                      fontSize: 14,
-                      fontWeight: current ? FontWeight.w600 : FontWeight.w400,
-                      height: 1.6,
+                      fontSize: 13,
+                      fontWeight: current ? FontWeight.w500 : FontWeight.w400,
+                      height: 1.5,
                     ),
                   ),
                 ),
-                const SizedBox(width: 10),
-                Icon(
-                  LucideIcons.chevron_right,
-                  size: 16,
-                  color: current ? palette.accentText : palette.muted,
-                ),
+                if (label != null) ...[
+                  const SizedBox(width: 12),
+                  Text(
+                    label,
+                    style: TextStyle(
+                      color: current ? palette.accentText : palette.muted,
+                      fontSize: 13,
+                      fontWeight: current ? FontWeight.w500 : FontWeight.w400,
+                      height: 1.5,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

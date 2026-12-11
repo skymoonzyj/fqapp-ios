@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../models/media_item.dart';
 import '../../services/audio_download_store.dart';
@@ -19,6 +19,7 @@ class AudioOfflineSection extends StatefulWidget {
     required this.cover,
     required this.toneId,
     required this.chapters,
+    this.readingOrder,
     this.downloader,
     this.store,
   });
@@ -30,6 +31,7 @@ class AudioOfflineSection extends StatefulWidget {
   /// 当前音色。同一章在不同音色下是两份资源，因此下载也按音色区分。
   final String toneId;
   final List<Chapter> chapters;
+  final List<Chapter>? readingOrder;
 
   /// 测试注入用；生产走单例。
   final AudioDownloader? downloader;
@@ -102,7 +104,7 @@ class _AudioOfflineSectionState extends State<AudioOfflineSection> {
   }
 
   List<Chapter> get _pending => [
-    for (final chapter in widget.chapters)
+    for (final chapter in widget.readingOrder ?? widget.chapters)
       if (!_downloaded.contains(chapter.itemId)) chapter,
   ];
 
@@ -202,10 +204,7 @@ class _AudioOfflineSectionState extends State<AudioOfflineSection> {
         const Divider(height: 32),
         Text('离线音频', style: theme.textTheme.titleMedium),
         const SizedBox(height: 8),
-        Text(
-          downloadedLabel,
-          key: const Key('audio_offline_summary'),
-        ),
+        Text(downloadedLabel, key: const Key('audio_offline_summary')),
         const SizedBox(height: 6),
         Text(
           '下载当前音色的讲书音频后，断网也能继续听。音频以加密形态保存在本地，'
@@ -236,9 +235,7 @@ class _AudioOfflineSectionState extends State<AudioOfflineSection> {
                     ? null
                     : () => unawaited(_startDownload()),
                 child: Text(
-                  pending.isEmpty
-                      ? '本音色已全部下载'
-                      : '下载剩余 ${pending.length} 章音频',
+                  pending.isEmpty ? '本音色已全部下载' : '下载剩余 ${pending.length} 章音频',
                 ),
               ),
               if (tasks.any(

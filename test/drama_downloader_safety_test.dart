@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -6,6 +7,7 @@ import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/services/drama_download_store.dart';
 import 'package:fqapp/services/drama_downloader.dart';
 import 'package:fqapp/services/episode_source_cache.dart';
+
 import 'support/fakes.dart';
 
 void main() {
@@ -34,7 +36,9 @@ void main() {
   });
 
   test('拒绝 Content-Range 起始偏移与本地续传长度不符的响应', () async {
-    final directory = await Directory.systemTemp.createTemp('drama-range-check-');
+    final directory = await Directory.systemTemp.createTemp(
+      'drama-range-check-',
+    );
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() async {
       await server.close(force: true);
@@ -42,7 +46,10 @@ void main() {
     });
     server.listen((request) async {
       request.response.statusCode = HttpStatus.partialContent;
-      request.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes 2-5/6');
+      request.response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes 2-5/6',
+      );
       request.response.contentLength = 4;
       request.response.add([1, 2, 3, 4]);
       await request.response.close();
@@ -75,7 +82,9 @@ void main() {
   });
 
   test('未知总长度的响应不会登记为完整下载', () async {
-    final directory = await Directory.systemTemp.createTemp('drama-unknown-size-');
+    final directory = await Directory.systemTemp.createTemp(
+      'drama-unknown-size-',
+    );
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() async {
       await server.close(force: true);
@@ -114,15 +123,29 @@ void main() {
   });
 }
 
-Future<DramaDownloadTask> _waitForTerminalTask(DramaDownloader downloader) async {
-  for (var i = 0; i < 300; i++) {
+Future<DramaDownloadTask> _waitForTerminalTask(
+  DramaDownloader downloader,
+) async {
+  final terminalTask = Completer<DramaDownloadTask>();
+  void checkTask() {
     final tasks = downloader.value;
-    if (tasks.isNotEmpty &&
+    if (!terminalTask.isCompleted &&
+        tasks.isNotEmpty &&
         (tasks.single.status == DramaDownloadStatus.completed ||
             tasks.single.status == DramaDownloadStatus.failed)) {
-      return tasks.single;
+      terminalTask.complete(tasks.single);
     }
-    await Future<void>.delayed(const Duration(milliseconds: 10));
   }
-  throw StateError('download task did not finish');
+
+  downloader.addListener(checkTask);
+  try {
+    checkTask();
+    // Failed transfers retry after 900ms and 1800ms; allow time for real I/O.
+    return await terminalTask.future.timeout(
+      const Duration(seconds: 10),
+      onTimeout: () => throw StateError('download task did not finish'),
+    );
+  } finally {
+    downloader.removeListener(checkTask);
+  }
 }

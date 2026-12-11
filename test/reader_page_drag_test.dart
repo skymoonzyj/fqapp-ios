@@ -1,43 +1,262 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/reader_preferences.dart';
 import 'package:fqapp/widgets/reader/reader_chapter_layout.dart';
 import 'package:fqapp/widgets/reader/reader_paged_view.dart';
+import 'package:fqapp/widgets/reader/reader_text_selection.dart';
 
 void main() {
+  testWidgets('first cover turn after switching style during a slide drag', (
+    tester,
+  ) async {
+    final style = await _pumpPager(tester, ReaderPageTurnStyle.slide);
+    final pager = tester.state<ReaderPagedViewState>(
+      find.byType(ReaderPagedView),
+    );
+    final viewport = find.byType(PageView);
+    final gesture = await tester.startGesture(tester.getCenter(viewport));
+    await gesture.moveBy(const Offset(-75, 0));
+    await tester.pump();
+    expect(pager.isTurning, isTrue);
+
+    style.value = ReaderPageTurnStyle.cover;
+    await tester.pump();
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(pager.isTurning, isFalse);
+    expect(pager.currentPage, 1);
+
+    await tester.drag(viewport, const Offset(-320, 0));
+    await tester.pumpAndSettle();
+    expect(pager.currentPage, 2);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('unmarked adjacent pages skip selection painters', (
+    tester,
+  ) async {
+    final geometry = ReaderSelectionGeometry();
+    await _pumpPager(
+      tester,
+      ReaderPageTurnStyle.slide,
+      selectionScope: ReaderSelectionScope(
+        geometry: geometry,
+        washColor: Colors.yellow,
+        handleColor: Colors.black,
+        underlineColor: Colors.black,
+        narrationColor: Colors.yellow,
+      ),
+    );
+    expect(find.byType(ReaderBlockMarkLayer), findsWidgets);
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is CustomPaint && widget.painter is ReaderBlockMarkPainter,
+      ),
+      findsNothing,
+    );
+    final layer = tester.widget<ReaderBlockMarkLayer>(
+      find.byType(ReaderBlockMarkLayer).first,
+    );
+    final entry = geometry.entryFor(layer.block.index);
+    expect(entry, isNotNull);
+    expect(entry!.painter.height, greaterThan(0));
+  });
+
   for (final style in [ReaderPageTurnStyle.slide, ReaderPageTurnStyle.cover]) {
+    for (final waitForSettle in [false, true]) {
+      testWidgets(
+        '$style two real swipes advance twice (wait for settle: $waitForSettle)',
+        (tester) async {
+          await _pumpPager(tester, style);
+          final view = find.byType(PageView);
+          final controller = tester.widget<PageView>(view).controller!;
+          final pager = tester.state<ReaderPagedViewState>(
+            find.byType(ReaderPagedView),
+          );
+          final viewport = tester.getRect(view);
+          final start = viewport.centerRight - const Offset(50, 0);
+          final first = await tester.createGesture();
+          await first.down(
+            start,
+            timeStamp: tester.binding.currentSystemFrameTimeStamp,
+          );
+          for (var sample = 0; sample < 3; sample++) {
+            await tester.pump(const Duration(milliseconds: 16));
+            await first.moveBy(
+              Offset(-viewport.width * .2, 0),
+              timeStamp: tester.binding.currentSystemFrameTimeStamp,
+            );
+          }
+          expect(controller.page, closeTo(1.6, .01));
+          await first.up(timeStamp: tester.binding.currentSystemFrameTimeStamp);
+          expect(controller.position.isScrollingNotifier.value, isTrue);
+
+          if (waitForSettle) {
+            await tester.pumpAndSettle();
+            expect(controller.page, 2);
+            expect(controller.position.isScrollingNotifier.value, isFalse);
+          }
+          final second = await tester.createGesture();
+          await second.down(
+            start,
+            timeStamp: tester.binding.currentSystemFrameTimeStamp,
+          );
+          for (var sample = 0; sample < 3; sample++) {
+            await tester.pump(const Duration(milliseconds: 16));
+            await second.moveBy(
+              Offset(-viewport.width * .8 / 3, 0),
+              timeStamp: tester.binding.currentSystemFrameTimeStamp,
+            );
+          }
+          await second.up(
+            timeStamp: tester.binding.currentSystemFrameTimeStamp,
+          );
+          await tester.pumpAndSettle();
+
+          expect(controller.page, 3);
+          expect(pager.isTurning, isFalse);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+
+    testWidgets(
+      '$style held queued pointer turns exactly once after settling',
+      (tester) async {
+        await _pumpPager(tester, style);
+        final view = find.byType(PageView);
+        final controller = tester.widget<PageView>(view).controller!;
+        final pager = tester.state<ReaderPagedViewState>(
+          find.byType(ReaderPagedView),
+        );
+        final viewport = tester.getRect(view);
+        final firstTurn = pager.turnPage(1);
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(controller.position.isScrollingNotifier.value, isTrue);
+        final gesture = await tester.startGesture(
+          viewport.centerRight - const Offset(50, 0),
+        );
+
+        // Only pointer down happens during the first turn. Moving after it
+        // finishes must retain the captured gesture instead of also dragging.
+        await tester.pumpAndSettle();
+        await firstTurn;
+        expect(controller.page, 2);
+        expect(controller.position.isScrollingNotifier.value, isFalse);
+        await gesture.moveBy(Offset(-viewport.width, 0));
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(controller.page, 3);
+        expect(pager.isTurning, isFalse);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('$style queued swipe release schedules a frame from idle', (
+      tester,
+    ) async {
+      await _pumpPager(tester, style);
+      final view = find.byType(PageView);
+      final controller = tester.widget<PageView>(view).controller!;
+      final pager = tester.state<ReaderPagedViewState>(
+        find.byType(ReaderPagedView),
+      );
+      final viewport = tester.getRect(view);
+      final firstTurn = pager.turnPage(1);
+      await tester.pump(const Duration(milliseconds: 16));
+      final gesture = await tester.startGesture(
+        viewport.centerRight - const Offset(50, 0),
+      );
+      await gesture.moveBy(Offset(-viewport.width * .6, 0));
+
+      // Leave the captured swipe held until every existing animation stops.
+      // No page turn is queued until pointer up below.
+      await tester.pumpAndSettle();
+      await firstTurn;
+      expect(controller.page, 2);
+      expect(controller.position.isScrollingNotifier.value, isFalse);
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      await gesture.up();
+      // Check before pumping: pumpAndSettle would supply a frame itself and
+      // conceal a queue drain that only registered a post-frame callback.
+      expect(tester.binding.hasScheduledFrame, isTrue);
+      await tester.pumpAndSettle();
+
+      expect(controller.page, 3);
+      expect(pager.isTurning, isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('$style rapid reversals reuse the active pair and settle', (
+      tester,
+    ) async {
+      await _pumpPager(tester, style);
+      final view = find.byType(PageView);
+      final controller = tester.widget<PageView>(view).controller!;
+      final pager = tester.state<ReaderPagedViewState>(
+        find.byType(ReaderPagedView),
+      );
+      final width = controller.position.viewportDimension;
+      for (var attempt = 0; attempt < 12; attempt++) {
+        final backward = attempt.isEven;
+        // Interrupt a snap while the old page still owns the midpoint.
+        controller.jumpTo(width * (backward ? 1.2 : 1.8));
+        final gesture = await tester.startGesture(tester.getCenter(view));
+        await gesture.moveBy(Offset(backward ? 270 : -270, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(controller.page, closeTo(backward ? 1 : 2, .001));
+        await gesture.up();
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(pager.isTurning, isFalse);
+      }
+      expect(tester.takeException(), isNull);
+    });
+
     for (final direction in [1, -1]) {
-      for (final startX in [140.0, 280.0]) {
-        testWidgets('$style direction $direction follows finger from $startX', (
+      for (final startX in [40.0, 140.0, 280.0, 360.0]) {
+        testWidgets('$style 翻页从屏幕边沿滑入，与触点无关（direction $direction x=$startX）', (
           tester,
         ) async {
           await _pumpPager(tester, style);
           final viewport = tester.getRect(find.byType(PageView));
-          var finger = viewport.topLeft + Offset(startX, 300);
-          final gesture = await tester.startGesture(finger);
           final seamPage = direction > 0 ? 2 : 1;
-          for (final distance in [30.0, 50.0, -20.0]) {
-            finger += Offset(-direction * distance, 0);
-            await gesture.moveTo(finger);
+          final gesture = await tester.startGesture(
+            viewport.topLeft + Offset(startX, 300),
+          );
+          // 位移从「起手点以来的手指位移」算，因此接缝位置只跟拖了多远
+          // 有关，跟手指按在屏幕哪个位置无关：下一页的左缘从右缘进入、
+          // 上一页的右缘从左缘进入，中途反向也按位移退回去。
+          for (final distance in [24.0, 60.0, 40.0]) {
+            await gesture.moveTo(
+              viewport.topLeft + Offset(startX - direction * distance, 300),
+            );
             await tester.pump();
             final seam = tester.getTopLeft(
               find.byKey(ValueKey('reader-text-page-$seamPage')),
             );
-            expect(seam.dx, closeTo(finger.dx, 0.1));
+            final expected = direction > 0
+                ? viewport.right - distance
+                : viewport.left + distance;
+            expect(seam.dx, closeTo(expected, 0.1));
           }
+          // 拖过屏宽一半以上再松手，翻页完成。
+          await gesture.moveTo(
+            viewport.topLeft + Offset(startX - direction * 320, 300),
+          );
+          await tester.pump();
           await gesture.up();
           await tester.pumpAndSettle();
           final controller = tester
               .widget<PageView>(find.byType(PageView))
               .controller!;
-          final expectedPage = startX < 200
-              ? (direction > 0 ? 2 : 1)
-              : (direction > 0 ? 1 : 0);
-          expect(controller.page, expectedPage.toDouble());
+          expect(controller.page, (direction > 0 ? 2 : 0).toDouble());
           expect(tester.takeException(), isNull);
         });
       }
@@ -159,7 +378,13 @@ void main() {
   }
 }
 
-Future<void> _pumpPager(WidgetTester tester, ReaderPageTurnStyle style) async {
+Future<ValueNotifier<ReaderPageTurnStyle>> _pumpPager(
+  WidgetTester tester,
+  ReaderPageTurnStyle initialStyle, {
+  ReaderSelectionScope? selectionScope,
+}) async {
+  final style = ValueNotifier(initialStyle);
+  addTearDown(style.dispose);
   await tester.binding.setSurfaceSize(const Size(600, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final layout = ReaderChapterLayout(
@@ -177,25 +402,30 @@ Future<void> _pumpPager(WidgetTester tester, ReaderPageTurnStyle style) async {
       fontFamily: null,
     ),
   );
-  expect(layout.pages.length, greaterThan(2));
+  expect(layout.pages.length, greaterThan(3));
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
         body: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 100),
-          child: ReaderPagedView(
-            layout: layout,
-            pageIndex: 1,
-            hasPreviousChapter: true,
-            hasNextChapter: true,
-            onPageChanged: (_) {},
-            onBoundary: (_) async {},
-            onDragStart: () {},
-            turnStyle: style,
-            backgroundColor: Colors.white,
+          child: ValueListenableBuilder(
+            valueListenable: style,
+            builder: (context, value, _) => ReaderPagedView(
+              layout: layout,
+              pageIndex: 1,
+              hasPreviousChapter: true,
+              hasNextChapter: true,
+              onPageChanged: (_) {},
+              onBoundary: (_) async {},
+              onDragStart: () {},
+              turnStyle: value,
+              backgroundColor: Colors.white,
+              selectionScope: selectionScope,
+            ),
           ),
         ),
       ),
     ),
   );
+  return style;
 }

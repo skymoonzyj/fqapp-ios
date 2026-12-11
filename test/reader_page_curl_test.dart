@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -125,41 +126,38 @@ void main() {
   group('ReaderPageCurl widget', () {
     for (final forward in [true, false]) {
       for (final progress in [0.0, 0.5, 1.0]) {
-        testWidgets(
-          'renders at progress $progress forward=$forward',
-          (tester) async {
-            await tester.pumpWidget(
-              MaterialApp(
-                home: SizedBox(
-                  width: 400,
-                  height: 800,
-                  child: ReaderPageCurl(
-                    outgoing: const ColoredBox(
-                      color: Colors.white,
-                      child: Text('outgoing'),
-                    ),
-                    incoming: const ColoredBox(
-                      color: Colors.grey,
-                      child: Text('incoming'),
-                    ),
-                    progress: progress,
-                    forward: forward,
-                    backgroundColor: Colors.white,
+        testWidgets('renders at progress $progress forward=$forward', (
+          tester,
+        ) async {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: SizedBox(
+                width: 400,
+                height: 800,
+                child: ReaderPageCurl(
+                  outgoing: const ColoredBox(
+                    color: Colors.white,
+                    child: Text('outgoing'),
                   ),
+                  incoming: const ColoredBox(
+                    color: Colors.grey,
+                    child: Text('incoming'),
+                  ),
+                  progress: progress,
+                  forward: forward,
+                  backgroundColor: Colors.white,
                 ),
               ),
-            );
-            expect(tester.takeException(), isNull);
-          },
-        );
+            ),
+          );
+          expect(tester.takeException(), isNull);
+        });
       }
     }
   });
 
   test('curl style persists through preferences', () async {
-    SharedPreferences.setMockInitialValues({
-      'reader_page_turn_style': 'curl',
-    });
+    SharedPreferences.setMockInitialValues({'reader_page_turn_style': 'curl'});
     final loaded = await ReaderPreferences.load();
     expect(loaded.pageTurnStyle, ReaderPageTurnStyle.curl);
   });
@@ -169,24 +167,49 @@ void main() {
       WidgetTester tester, {
       required List<int> pages,
       required List<int> boundaries,
+      bool tapTurns = false,
+      ReaderPageTurnStyle turnStyle = ReaderPageTurnStyle.curl,
+      void Function(VoidCallback replaceLayout)? onLayoutResetReady,
     }) async {
       await tester.binding.setSurfaceSize(const Size(400, 800));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final key = GlobalKey<ReaderPagedViewState>();
+      var layout = _twoPageLayout();
+      var pageIndex = 0;
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: ReaderPagedView(
-              key: key,
-              layout: _twoPageLayout(),
-              pageIndex: 0,
-              hasPreviousChapter: false,
-              hasNextChapter: true,
-              onPageChanged: (index) => pages.add(index),
-              onBoundary: (direction) async => boundaries.add(direction),
-              onDragStart: () {},
-              turnStyle: ReaderPageTurnStyle.curl,
-              backgroundColor: Colors.white,
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                onLayoutResetReady?.call(() {
+                  setState(() => layout = _twoPageLayout());
+                });
+                return GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onTapUp: tapTurns
+                      ? (details) => unawaited(
+                          key.currentState!.turnPage(
+                            details.localPosition.dx < 200 ? -1 : 1,
+                          ),
+                        )
+                      : null,
+                  child: ReaderPagedView(
+                    key: key,
+                    layout: layout,
+                    pageIndex: pageIndex,
+                    hasPreviousChapter: false,
+                    hasNextChapter: true,
+                    onPageChanged: (index) {
+                      pages.add(index);
+                      setState(() => pageIndex = index);
+                    },
+                    onBoundary: (direction) async => boundaries.add(direction),
+                    onDragStart: () {},
+                    turnStyle: turnStyle,
+                    backgroundColor: Colors.white,
+                  ),
+                );
+              },
             ),
           ),
         ),
@@ -195,16 +218,528 @@ void main() {
       return key.currentState!;
     }
 
+    Future<TestGesture> startSwipeDuringCurl(
+      WidgetTester tester,
+      ReaderPagedViewState state,
+    ) async {
+      final center = tester.getCenter(find.byType(ReaderPagedView));
+      final first = await tester.startGesture(center);
+      await first.moveBy(const Offset(-40, 0));
+      await tester.pump();
+      expect(find.byType(ReaderPageCurl), findsOneWidget);
+      expect(state.currentPage, 0);
+
+      await first.up();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(find.byType(ReaderPageCurl), findsOneWidget);
+      expect(state.isTurning, isTrue);
+
+      final second = await tester.startGesture(center);
+      await second.moveBy(const Offset(-100, 0));
+      await tester.pump();
+      expect(state.currentPage, 0);
+      return second;
+    }
+
+    Future<void> settleCurlWhileHoldingSwipe(
+      WidgetTester tester,
+      ReaderPagedViewState state,
+      List<int> pages,
+    ) async {
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(pages, [1]);
+      expect(state.currentPage, 1);
+      expect(find.byKey(const ValueKey('reader-text-page-0')), findsNothing);
+      expect(find.byKey(const ValueKey('reader-text-page-1')), findsOneWidget);
+      expect(find.byType(ReaderPageCurl), findsNothing);
+      expect(state.isTurning, isTrue);
+    }
+
     testWidgets('turnPage curls to the next page', (tester) async {
       final pages = <int>[];
       final boundaries = <int>[];
-      final state = await pumpPaged(tester, pages: pages, boundaries: boundaries);
+      final state = await pumpPaged(
+        tester,
+        pages: pages,
+        boundaries: boundaries,
+      );
       expect(state, isNotNull);
       // turnPage awaits the curl animation, which only advances on pumps:
       // start it without awaiting, then settle.
       unawaited(state.turnPage(1));
       await tester.pumpAndSettle();
       expect(pages, equals([1]));
+      expect(state.currentPage, 1);
+      expect(boundaries, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('consecutive taps animate and retain each destination page', (
+      tester,
+    ) async {
+      final pages = <int>[];
+      final boundaries = <int>[];
+      final state = await pumpPaged(
+        tester,
+        pages: pages,
+        boundaries: boundaries,
+        tapTurns: true,
+      );
+      for (final target in [1, 2, 1, 0]) {
+        final forward = target > state.currentPage!;
+        await tester.tapAt(Offset(forward ? 350 : 50, 400));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(find.byType(ReaderPageCurl), findsOneWidget);
+        await tester.pumpAndSettle();
+        expect(state.currentPage, target);
+        expect(find.byType(ReaderPageCurl), findsNothing);
+      }
+      expect(pages, [1, 2, 1, 0]);
+      expect(boundaries, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('consecutive swipes retain each destination page', (
+      tester,
+    ) async {
+      final pages = <int>[];
+      final boundaries = <int>[];
+      final state = await pumpPaged(
+        tester,
+        pages: pages,
+        boundaries: boundaries,
+      );
+      for (final target in [1, 2, 1, 0]) {
+        final forward = target > state.currentPage!;
+        await tester.drag(
+          find.byType(ReaderPagedView),
+          Offset(forward ? -150 : 150, 0),
+        );
+        await tester.pumpAndSettle();
+        expect(state.currentPage, target);
+        expect(find.byType(ReaderPageCurl), findsNothing);
+      }
+      expect(pages, [1, 2, 1, 0]);
+      expect(boundaries, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a swipe during a curl turn runs after it settles', (
+      tester,
+    ) async {
+      final pages = <int>[];
+      final boundaries = <int>[];
+      final state = await pumpPaged(
+        tester,
+        pages: pages,
+        boundaries: boundaries,
+      );
+
+      unawaited(state.turnPage(1));
+      await tester.pump(const Duration(milliseconds: 60));
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byType(ReaderPagedView)),
+      );
+      await gesture.moveBy(const Offset(-150, 0));
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(pages, [1, 2]);
+      expect(state.currentPage, 2);
+      expect(boundaries, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a swipe during a slide turn runs after it settles', (
+      tester,
+    ) async {
+      final pages = <int>[];
+      final boundaries = <int>[];
+      final state = await pumpPaged(
+        tester,
+        pages: pages,
+        boundaries: boundaries,
+        turnStyle: ReaderPageTurnStyle.slide,
+      );
+
+      unawaited(state.turnPage(1));
+      await tester.pump(const Duration(milliseconds: 60));
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byType(ReaderPagedView)),
+      );
+      await gesture.moveBy(const Offset(-150, 0));
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(pages, [1, 2]);
+      expect(state.currentPage, 2);
+      expect(boundaries, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('opposite queued swipes run in order after the pending turn', (
+      tester,
+    ) async {
+      final pages = <int>[];
+      final boundaries = <int>[];
+      final state = await pumpPaged(
+        tester,
+        pages: pages,
+        boundaries: boundaries,
+      );
+
+      unawaited(state.turnPage(1));
+      await tester.pump(const Duration(milliseconds: 60));
+      for (final delta in [const Offset(-150, 0), const Offset(150, 0)]) {
+        final gesture = await tester.startGesture(
+          tester.getCenter(find.byType(ReaderPagedView)),
+        );
+        await gesture.moveBy(delta);
+        await gesture.up();
+      }
+      await tester.pumpAndSettle();
+
+      expect(pages, [1, 2, 1]);
+      expect(state.currentPage, 1);
+      expect(boundaries, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    for (final holdAcrossSettle in [false, true]) {
+      testWidgets(
+        holdAcrossSettle
+            ? 'a second curl swipe survives the outgoing page being removed'
+            : 'a second curl swipe released before settlement runs in order',
+        (tester) async {
+          final pages = <int>[];
+          final boundaries = <int>[];
+          final state = await pumpPaged(
+            tester,
+            pages: pages,
+            boundaries: boundaries,
+          );
+          final second = await startSwipeDuringCurl(tester, state);
+          if (holdAcrossSettle) {
+            await settleCurlWhileHoldingSwipe(tester, state, pages);
+          }
+          await second.up();
+          await tester.pumpAndSettle();
+
+          expect(pages, [1, 2]);
+          expect(state.currentPage, 2);
+          expect(state.isTurning, isFalse);
+          expect(find.byType(ReaderPageCurl), findsNothing);
+          expect(boundaries, isEmpty);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+
+    testWidgets('cancelling a held second swipe leaves the curl pager usable', (
+      tester,
+    ) async {
+      final pages = <int>[];
+      final boundaries = <int>[];
+      final state = await pumpPaged(
+        tester,
+        pages: pages,
+        boundaries: boundaries,
+      );
+      final second = await startSwipeDuringCurl(tester, state);
+      await settleCurlWhileHoldingSwipe(tester, state, pages);
+      await second.cancel();
+      await tester.pumpAndSettle();
+
+      expect(pages, [1]);
+      expect(state.currentPage, 1);
+      expect(state.isTurning, isFalse);
+      await tester.drag(find.byType(ReaderPagedView), const Offset(-100, 0));
+      await tester.pumpAndSettle();
+
+      expect(pages, [1, 2]);
+      expect(state.currentPage, 2);
+      expect(state.isTurning, isFalse);
+      expect(find.byType(ReaderPageCurl), findsNothing);
+      expect(boundaries, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    for (final advanceAgain in [false, true]) {
+      testWidgets(
+        advanceAgain
+            ? 'a held second swipe can retreat then advance after settlement'
+            : 'a held second swipe can retreat to cancel after settlement',
+        (tester) async {
+          final pages = <int>[];
+          final boundaries = <int>[];
+          final state = await pumpPaged(
+            tester,
+            pages: pages,
+            boundaries: boundaries,
+          );
+          final second = await startSwipeDuringCurl(tester, state);
+          await settleCurlWhileHoldingSwipe(tester, state, pages);
+          await second.moveBy(const Offset(40, 0));
+          await tester.pump();
+          if (advanceAgain) {
+            await second.moveBy(const Offset(-60, 0));
+            await tester.pump();
+          }
+          await second.up();
+          await tester.pumpAndSettle();
+
+          expect(pages, advanceAgain ? [1, 2] : [1]);
+          expect(state.currentPage, advanceAgain ? 2 : 1);
+          expect(state.isTurning, isFalse);
+          expect(find.byType(ReaderPageCurl), findsNothing);
+          if (!advanceAgain) {
+            await tester.drag(
+              find.byType(ReaderPagedView),
+              const Offset(-100, 0),
+            );
+            await tester.pumpAndSettle();
+            expect(pages, [1, 2]);
+            expect(state.currentPage, 2);
+            expect(state.isTurning, isFalse);
+          }
+          expect(boundaries, isEmpty);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+
+    testWidgets('replacing the layout clears a held curl before release', (
+      tester,
+    ) async {
+      final pages = <int>[];
+      final boundaries = <int>[];
+      late VoidCallback replaceLayout;
+      final state = await pumpPaged(
+        tester,
+        pages: pages,
+        boundaries: boundaries,
+        onLayoutResetReady: (replace) => replaceLayout = replace,
+      );
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byType(ReaderPagedView)),
+      );
+      await gesture.moveBy(const Offset(-100, 0));
+      await tester.pump();
+      expect(find.byType(ReaderPageCurl), findsOneWidget);
+      expect(state.currentPage, 0);
+
+      replaceLayout();
+      await tester.pump();
+      expect(find.byType(ReaderPageCurl), findsNothing);
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(pages, isEmpty);
+      expect(state.currentPage, 0);
+      expect(state.isTurning, isFalse);
+      expect(boundaries, isEmpty);
+
+      await tester.drag(find.byType(ReaderPagedView), const Offset(-100, 0));
+      await tester.pumpAndSettle();
+      expect(pages, [1]);
+      expect(state.currentPage, 1);
+      expect(state.isTurning, isFalse);
+      expect(boundaries, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'replacing the layout ignores a pointer down before drag recognition',
+      (tester) async {
+        final pages = <int>[];
+        final boundaries = <int>[];
+        late VoidCallback replaceLayout;
+        final state = await pumpPaged(
+          tester,
+          pages: pages,
+          boundaries: boundaries,
+          onLayoutResetReady: (replace) => replaceLayout = replace,
+        );
+        final gesture = await tester.startGesture(
+          tester.getCenter(find.byType(ReaderPagedView)),
+        );
+        expect(find.byType(ReaderPageCurl), findsNothing);
+        expect(state.currentPage, 0);
+
+        replaceLayout();
+        await tester.pump();
+        await gesture.moveBy(const Offset(-40, 0));
+        await tester.pump();
+        await gesture.moveBy(const Offset(-60, 0));
+        await tester.pump();
+        expect(find.byType(ReaderPageCurl), findsNothing);
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(pages, isEmpty);
+        expect(state.currentPage, 0);
+        expect(state.isTurning, isFalse);
+        expect(boundaries, isEmpty);
+
+        await tester.drag(find.byType(ReaderPagedView), const Offset(-100, 0));
+        await tester.pumpAndSettle();
+        expect(pages, [1]);
+        expect(state.currentPage, 1);
+        expect(state.isTurning, isFalse);
+        expect(find.byType(ReaderPageCurl), findsNothing);
+        expect(boundaries, isEmpty);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('replacing the layout clears a held queued curl swipe', (
+      tester,
+    ) async {
+      final pages = <int>[];
+      final boundaries = <int>[];
+      late VoidCallback replaceLayout;
+      final state = await pumpPaged(
+        tester,
+        pages: pages,
+        boundaries: boundaries,
+        onLayoutResetReady: (replace) => replaceLayout = replace,
+      );
+      final second = await startSwipeDuringCurl(tester, state);
+      await settleCurlWhileHoldingSwipe(tester, state, pages);
+
+      replaceLayout();
+      await tester.pump();
+      await second.up();
+      await tester.pumpAndSettle();
+      expect(pages, [1]);
+      expect(state.currentPage, 1);
+      expect(state.isTurning, isFalse);
+      expect(find.byType(ReaderPageCurl), findsNothing);
+      expect(boundaries, isEmpty);
+
+      await tester.drag(find.byType(ReaderPagedView), const Offset(-100, 0));
+      await tester.pumpAndSettle();
+      expect(pages, [1, 2]);
+      expect(state.currentPage, 2);
+      expect(state.isTurning, isFalse);
+      expect(boundaries, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'cancelling an active curl restores the page and allows reuse',
+      (tester) async {
+        final pages = <int>[];
+        final boundaries = <int>[];
+        final state = await pumpPaged(
+          tester,
+          pages: pages,
+          boundaries: boundaries,
+        );
+        final gesture = await tester.startGesture(
+          tester.getCenter(find.byType(ReaderPagedView)),
+        );
+        await gesture.moveBy(const Offset(-100, 0));
+        await tester.pump();
+        expect(find.byType(ReaderPageCurl), findsOneWidget);
+        expect(state.currentPage, 0);
+
+        await gesture.cancel();
+        await tester.pumpAndSettle();
+        expect(pages, isEmpty);
+        expect(state.currentPage, 0);
+        expect(state.isTurning, isFalse);
+        expect(find.byType(ReaderPageCurl), findsNothing);
+        expect(boundaries, isEmpty);
+
+        await tester.drag(find.byType(ReaderPagedView), const Offset(-100, 0));
+        await tester.pumpAndSettle();
+        expect(pages, [1]);
+        expect(state.currentPage, 1);
+        expect(state.isTurning, isFalse);
+        expect(boundaries, isEmpty);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('a trackpad pan completes the curl', (tester) async {
+      final pages = <int>[];
+      final boundaries = <int>[];
+      final state = await pumpPaged(
+        tester,
+        pages: pages,
+        boundaries: boundaries,
+      );
+      final center = tester.getCenter(find.byType(ReaderPagedView));
+      final gesture = await tester.createGesture(
+        kind: PointerDeviceKind.trackpad,
+      );
+      await gesture.panZoomStart(center);
+      await gesture.panZoomUpdate(center, pan: const Offset(-40, 0));
+      await tester.pump();
+      expect(find.byType(ReaderPageCurl), findsOneWidget);
+      expect(state.currentPage, 0);
+      expect(state.isTurning, isTrue);
+
+      await gesture.panZoomUpdate(center, pan: const Offset(-100, 0));
+      await tester.pump();
+      await gesture.panZoomEnd();
+      await tester.pumpAndSettle();
+      expect(pages, [1]);
+      expect(state.currentPage, 1);
+      expect(state.isTurning, isFalse);
+      expect(find.byType(ReaderPageCurl), findsNothing);
+      expect(boundaries, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('replacing the layout discards an earlier trackpad pan start', (
+      tester,
+    ) async {
+      final pages = <int>[];
+      final boundaries = <int>[];
+      late VoidCallback replaceLayout;
+      final state = await pumpPaged(
+        tester,
+        pages: pages,
+        boundaries: boundaries,
+        onLayoutResetReady: (replace) => replaceLayout = replace,
+      );
+      final center = tester.getCenter(find.byType(ReaderPagedView));
+      final gesture = await tester.createGesture(
+        kind: PointerDeviceKind.trackpad,
+      );
+      await gesture.panZoomStart(center);
+      expect(find.byType(ReaderPageCurl), findsNothing);
+      replaceLayout();
+      await tester.pump();
+      await gesture.panZoomUpdate(center, pan: const Offset(-40, 0));
+      await tester.pump();
+      await gesture.panZoomUpdate(center, pan: const Offset(-100, 0));
+      await tester.pump();
+      expect(find.byType(ReaderPageCurl), findsNothing);
+      await gesture.panZoomEnd();
+      await tester.pumpAndSettle();
+      expect(pages, isEmpty);
+      expect(state.currentPage, 0);
+      expect(state.isTurning, isFalse);
+      expect(boundaries, isEmpty);
+
+      final freshGesture = await tester.createGesture(
+        kind: PointerDeviceKind.trackpad,
+      );
+      await freshGesture.panZoomStart(center);
+      await freshGesture.panZoomUpdate(center, pan: const Offset(-40, 0));
+      await tester.pump();
+      expect(find.byType(ReaderPageCurl), findsOneWidget);
+      await freshGesture.panZoomUpdate(center, pan: const Offset(-100, 0));
+      await tester.pump();
+      await freshGesture.panZoomEnd();
+      await tester.pumpAndSettle();
+      expect(pages, [1]);
+      expect(state.currentPage, 1);
+      expect(state.isTurning, isFalse);
+      expect(find.byType(ReaderPageCurl), findsNothing);
       expect(boundaries, isEmpty);
       expect(tester.takeException(), isNull);
     });
@@ -318,7 +853,12 @@ ReaderChapterLayout _twoPageLayout() {
   final spec = ReaderLayoutSpec(
     viewport: viewport,
     textScaler: TextScaler.noScaling,
-    preferences: const ReaderPreferences(),
+    preferences: const ReaderPreferences(
+      fontSize: 24,
+      lineHeight: 1.8,
+      paragraphSpacing: 12,
+      titleSize: 26,
+    ),
     fontFamily: null,
   );
   final content = ChapterContent(
@@ -334,7 +874,10 @@ ReaderChapterLayout _twoPageLayout() {
     content: content,
     spec: spec,
   );
-  assert(layout.pages.length >= 2, 'expected at least two pages');
+  assert(
+    layout.pages.length >= 3,
+    'queued gestures require at least three pages',
+  );
   return layout;
 }
 

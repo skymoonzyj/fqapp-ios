@@ -1,279 +1,541 @@
-import 'package:flutter/material.dart';
+import '../widgets/tablet_layout.dart';
+import 'dart:async';
+
+import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
+import '../models/media_item.dart';
+import '../models/reading_stats.dart';
+import '../services/app_style_tokens.dart';
+import '../services/book_open_preferences.dart';
+import '../services/desktop_platform.dart';
+import '../services/drama_feature_preferences.dart';
+import '../services/library_store.dart';
+import '../services/media_history_store.dart';
+import '../widgets/desktop_shell_scope.dart';
 import '../widgets/home/home_design.dart';
-import 'about_page.dart';
-import 'cached_books_page.dart';
-import 'cached_dramas_page.dart';
+import '../widgets/home/home_shelf.dart';
+import '../widgets/mine/classic_mine_entries.dart';
+import '../widgets/mine/classic_mine_heatmap.dart';
+import '../widgets/mine/classic_mine_summary.dart';
+import '../widgets/mine/classic_mine_top_books.dart';
+import '../widgets/mine/mine_entries.dart';
+import '../widgets/mine/minimal_mine_page.dart';
+import '../widgets/wenku/wenku_ui.dart';
+import 'detail_page.dart';
+import 'reading_statistics_page.dart';
 import 'settings_page.dart';
-import 'stats_page.dart';
 
-/// 个人中心（我的）页：顶部书友卡片 + 快捷入口（章节缓存/剧集缓存/设置/关于）
-/// + 嵌入式阅读与视听统计。
-class MinePage extends StatelessWidget {
+/// Both presentations keep one page state. Classic restores the statistics-first
+/// page from issue #288 (f329399), while archive keeps its separate stats route.
+class MinePage extends StatefulWidget {
   const MinePage({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final palette = HomePalette.of(context);
+  State<MinePage> createState() => _MinePageState();
+}
 
-    return Scaffold(
-      backgroundColor: palette.canvas,
-      appBar: AppBar(
-        title: const Text('我的'),
-        centerTitle: false,
-        backgroundColor: palette.canvas,
-        surfaceTintColor: Colors.transparent,
-        scrolledUnderElevation: 0,
-        actions: [
-          IconButton(
-            icon: const Icon(LucideIcons.settings),
-            tooltip: '设置',
-            onPressed: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const SettingsPage()),
-            ),
-          ),
-        ],
-      ),
-      body: StatsPage(
-        header: _buildProfileHeader(context, scheme, palette),
+class _MinePageState extends State<MinePage> {
+  ReadingStats _stats = ReadingStats.empty;
+  Listenable? _historyChanges;
+  Listenable? _readTimeChanges;
+  Timer? _reloadTimer;
+  bool _visible = false;
+  bool _storeDirty = true;
+
+  @override
+  void initState() {
+    super.initState();
+    DramaFeaturePreferences.instance.enabled.addListener(_onDramaChanged);
+  }
+
+  void _onDramaChanged() => setState(() {});
+
+  void _bindStore() {
+    final store = LibraryStore.instance;
+    if (_historyChanges != null || !store.isInitialized) return;
+    _historyChanges = store.historyListenable..addListener(_scheduleReload);
+    _readTimeChanges = store.readTimeListenable..addListener(_scheduleReload);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _bindStore();
+    final visible =
+        TickerMode.valuesOf(context).enabled &&
+        AppStyleTokens.of(context).isClassic;
+    final becameVisible = visible && !_visible;
+    _visible = visible;
+    if (!visible) {
+      _reloadTimer?.cancel();
+    } else if (becameVisible || _storeDirty) {
+      _reload();
+    }
+  }
+
+  void _scheduleReload() {
+    _storeDirty = true;
+    _reloadTimer?.cancel();
+    if (_visible) {
+      _reloadTimer = Timer(const Duration(milliseconds: 250), _reload);
+    }
+  }
+
+  void _reload() {
+    if (!mounted || !_visible) return;
+    _reloadTimer?.cancel();
+    final store = LibraryStore.instance;
+    // 装配降级时 store 可能还没就绪：保留 dirty，等下一次依赖变化再算，
+    // 否则经典「我的」会一直停在空统计。
+    if (!store.isInitialized) return;
+    _storeDirty = false;
+    setState(
+      () => _stats = ReadingStats.from(
+        history: store.historySnapshot(),
+        readTime: store.readTimeSnapshot(),
+        readTimeKinds: store.readTimeKindSnapshot(),
       ),
     );
   }
 
-  Widget _buildProfileHeader(
-    BuildContext context,
-    ColorScheme scheme,
-    HomePalette palette,
-  ) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // 个人概览卡片
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: palette.surface,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: palette.line, width: 0.6),
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 52,
-                height: 52,
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [Color(0xFFEF5038), Color(0xFFF27A65)],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
-                  borderRadius: BorderRadius.circular(16),
-                  boxShadow: [
-                    BoxShadow(
-                      color: HomePalette.accent.withValues(alpha: 0.22),
-                      blurRadius: 10,
-                      offset: const Offset(0, 4),
-                    ),
-                  ],
-                ),
-                child: const Icon(
-                  LucideIcons.circle_user_round,
-                  color: Colors.white,
-                  size: 28,
-                ),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '书友',
-                      style: TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.bold,
-                        color: palette.ink,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      '沉浸阅读，记录每一个好故事',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: palette.muted,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              GestureDetector(
-                onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => const SettingsPage()),
-                ),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 11,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: palette.soft,
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: palette.line, width: 0.5),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        LucideIcons.sliders_horizontal,
-                        size: 13,
-                        color: palette.accentText,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '设置',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: palette.accentText,
+  @override
+  void dispose() {
+    DramaFeaturePreferences.instance.enabled.removeListener(_onDramaChanged);
+    _reloadTimer?.cancel();
+    _historyChanges?.removeListener(_scheduleReload);
+    _readTimeChanges?.removeListener(_scheduleReload);
+    super.dispose();
+  }
+
+  // 刷新节奏（250ms 防抖 + TickerMode 可见性门）与 reading_statistics_page
+  // 同构；两处抽取见后续 issue。
+  void _openEntry(Map<String, dynamic> entry) => openBookDetail(
+    context,
+    MediaItem(
+      id: historyContentId(entry),
+      title: '${entry['title'] ?? ''}',
+      cover: '${entry['cover'] ?? ''}',
+      author: '${entry['author'] ?? ''}',
+      badge: '',
+      ep: '',
+      kind: '${entry['kind'] ?? 'book'}',
+      source: historySource(entry),
+      seriesId: entry['seriesId']?.toString(),
+      episodeId: entry['episodeId']?.toString(),
+    ),
+    entry: BookOpenEntry.shelf,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final style = AppStyleTokens.of(context);
+    final inDesktopFrame =
+        isWindowsDesktop && DesktopShellScope.hasFrameOf(context);
+    if (style.isMinimal) {
+      final today = DateUtils.dateOnly(DateTime.now());
+      final rank = _stats.rank
+          .where(
+            (item) => DramaFeaturePreferences.allowsKind(
+              item.entry['kind']?.toString(),
+            ),
+          )
+          .toList();
+      return MinimalMinePage(
+        stats: _stats,
+        today: today,
+        rank: rank,
+        onOpenEntry: _openEntry,
+        inDesktopFrame: inDesktopFrame,
+      );
+    }
+    if (style.isClassic) {
+      final palette = HomePalette.of(context);
+      final today = DateUtils.dateOnly(DateTime.now());
+      final rank = _stats.rank
+          .where(
+            (item) => DramaFeaturePreferences.allowsKind(
+              item.entry['kind']?.toString(),
+            ),
+          )
+          .toList();
+      if (isWindowsDesktop || TabletLayout.activeOf(context)) {
+        return Scaffold(
+          backgroundColor: palette.canvas,
+          appBar: inDesktopFrame
+              ? null
+              : AppBar(
+                  title: const Text('我的'),
+                  centerTitle: false,
+                  backgroundColor: palette.canvas,
+                  surfaceTintColor: Colors.transparent,
+                  scrolledUnderElevation: 0,
+                  actions: [
+                    IconButton(
+                      key: const ValueKey('classic-mine-settings'),
+                      tooltip: '应用设置',
+                      icon: const Icon(LucideIcons.settings, size: 21),
+                      onPressed: () => Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(
+                          builder: (_) => const SettingsPage(),
                         ),
                       ),
-                    ],
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                ),
+          body: LayoutBuilder(
+            builder: (context, constraints) {
+              final wide = constraints.maxWidth >= 960;
+              final desktopTopBar = inDesktopFrame
+                  ? Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Row(
+                        children: [
+                          Text(
+                            '我的',
+                            style: TextStyle(
+                              fontSize: 22,
+                              fontWeight: FontWeight.w700,
+                              color: palette.ink,
+                            ),
+                          ),
+                          const Spacer(),
+                          IconButton(
+                            key: const ValueKey('classic-mine-settings'),
+                            tooltip: '应用设置',
+                            icon: Icon(
+                              LucideIcons.settings,
+                              size: 20,
+                              color: palette.ink,
+                            ),
+                            onPressed: () => Navigator.push(
+                              context,
+                              MaterialPageRoute<void>(
+                                builder: (_) => const SettingsPage(),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  : const SizedBox.shrink();
+              if (wide) {
+                return ListView(
+                  key: const PageStorageKey('my-page-classic'),
+                  padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+                  children: [
+                    Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 1180),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            desktopTopBar,
+                            Row(
+                              key: const Key('windows-mine-two-column'),
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(
+                                  flex: 6,
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      ClassicMineSummary(
+                                        stats: _stats,
+                                        today: today,
+                                      ),
+                                      ClassicMineHeatmap(
+                                        stats: _stats,
+                                        today: today,
+                                      ),
+                                      ClassicMineTopBooks(
+                                        rank: rank,
+                                        onOpen: _openEntry,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 24),
+                                const Expanded(
+                                  flex: 4,
+                                  child: ClassicMineEntries(),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              }
+              return ListView(
+                key: const PageStorageKey('my-page-classic'),
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  inDesktopFrame ? 16 : 0,
+                  16,
+                  homeBottomClearance(context),
+                ),
+                children: [
+                  Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 760),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          desktopTopBar,
+                          ClassicMineSummary(stats: _stats, today: today),
+                          ClassicMineHeatmap(stats: _stats, today: today),
+                          ClassicMineTopBooks(rank: rank, onOpen: _openEntry),
+                          const ClassicMineEntries(),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        );
+      }
+      return Scaffold(
+        backgroundColor: palette.canvas,
+        appBar: AppBar(
+          title: const Text('我的'),
+          centerTitle: false,
+          backgroundColor: palette.canvas,
+          surfaceTintColor: Colors.transparent,
+          scrolledUnderElevation: 0,
+          actions: [
+            IconButton(
+              key: const ValueKey('classic-mine-settings'),
+              tooltip: '应用设置',
+              icon: const Icon(LucideIcons.settings, size: 21),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(builder: (_) => const SettingsPage()),
+              ),
+            ),
+            const SizedBox(width: 4),
+          ],
+        ),
+        body: LayoutBuilder(
+          builder: (context, constraints) {
+            // 600dp 起按平板处理,更窄才启用手机顺序。
+            final phone = constraints.maxWidth < 600;
+            return ListView(
+              key: const PageStorageKey('my-page-classic'),
+              padding: EdgeInsets.only(bottom: homeBottomClearance(context)),
+              children: [
+                ClassicMineSummary(stats: _stats, today: today),
+                if (phone) const ClassicMinePrimaryTools(),
+                ClassicMineHeatmap(stats: _stats, today: today),
+                ClassicMineTopBooks(
+                  rank: rank,
+                  onOpen: _openEntry,
+                  previewCount: phone
+                      ? 3
+                      : ClassicMineTopBooks.defaultPreviewCount,
+                ),
+                ClassicMineEntries(showTools: !phone),
+              ],
+            );
+          },
+        ),
+      );
+    }
+    if (isWindowsDesktop || TabletLayout.activeOf(context)) {
+      final palette = HomePalette.of(context);
+      final statsEntry = FeatureEntry(
+        key: const ValueKey('mine-statistics'),
+        title: '统计',
+        subtitle: '阅读记录、藏书与阅读时长',
+        icon: CupertinoIcons.chart_bar,
+        onTap: () => Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+            builder: (_) => const ReadingStatisticsPage(),
+          ),
+        ),
+      );
+      Widget buildDesktopBody() => LayoutBuilder(
+        builder: (context, constraints) {
+          final wide = constraints.maxWidth >= 920;
+          if (wide) {
+            return ListView(
+              key: const PageStorageKey('my-page'),
+              padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+              children: [
+                Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 1120),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (inDesktopFrame) ...[
+                          const ArchiveMasthead(
+                            title: '我的',
+                            code: '04 / PERSONAL ARCHIVE',
+                          ),
+                          const SizedBox(height: 16),
+                        ],
+                        Row(
+                          key: const Key('windows-mine-two-column'),
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              flex: 5,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  const _LocalIdentityPanel(),
+                                  SizedBox(height: style.sectionGap),
+                                  statsEntry,
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 20),
+                            const Expanded(flex: 6, child: MineEntries()),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            );
+          }
+          return Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 760),
+              child: ListView(
+                key: const PageStorageKey('my-page'),
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+                children: [
+                  if (inDesktopFrame) ...[
+                    const ArchiveMasthead(
+                      title: '我的',
+                      code: '04 / PERSONAL ARCHIVE',
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                  const _LocalIdentityPanel(),
+                  SizedBox(height: style.sectionGap),
+                  statsEntry,
+                  SizedBox(height: style.entryGap),
+                  const MineEntries(),
+                ],
+              ),
+            ),
+          );
+        },
+      );
+      if (inDesktopFrame) {
+        return Scaffold(
+          backgroundColor: palette.canvas,
+          body: buildDesktopBody(),
+        );
+      }
+      return WenkuPage(
+        header: const Align(
+          alignment: Alignment.centerLeft,
+          child: ArchiveMasthead(title: '我的', code: '04 / PERSONAL ARCHIVE'),
+        ),
+        child: Padding(
+          padding: EdgeInsets.only(top: featurePadding(context).top),
+          child: buildDesktopBody(),
+        ),
+      );
+    }
+    return WenkuPage(
+      header: const Align(
+        alignment: Alignment.centerLeft,
+        child: ArchiveMasthead(title: '我的', code: '04 / PERSONAL ARCHIVE'),
+      ),
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: ListView(
+            key: const PageStorageKey('my-page'),
+            padding: featurePadding(
+              context,
+            ).copyWith(bottom: DockLayout.scrollPaddingOf(context)),
+            children: [
+              const _LocalIdentityPanel(),
+              SizedBox(height: style.sectionGap),
+              FeatureEntry(
+                key: const ValueKey('mine-statistics'),
+                title: '统计',
+                subtitle: '阅读记录、藏书与阅读时长',
+                icon: CupertinoIcons.chart_bar,
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(
+                    builder: (_) => const ReadingStatisticsPage(),
                   ),
                 ),
               ),
+              SizedBox(height: style.entryGap),
+              const MineEntries(),
             ],
           ),
         ),
-        const SizedBox(height: 12),
-        // 4个快捷入口
-        Row(
-          children: [
-            _buildShortcutTile(
-              context: context,
-              icon: LucideIcons.bookmark,
-              iconColor: const Color(0xFF3B82F6),
-              label: '章节缓存',
-              palette: palette,
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const CachedBooksPage()),
-              ),
-            ),
-            const SizedBox(width: 8),
-            _buildShortcutTile(
-              context: context,
-              icon: LucideIcons.film,
-              iconColor: const Color(0xFFEF5038),
-              label: '剧集缓存',
-              palette: palette,
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const CachedDramasPage()),
-              ),
-            ),
-            const SizedBox(width: 8),
-            _buildShortcutTile(
-              context: context,
-              icon: LucideIcons.sliders_horizontal,
-              iconColor: const Color(0xFF10B981),
-              label: '应用设置',
-              palette: palette,
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const SettingsPage()),
-              ),
-            ),
-            const SizedBox(width: 8),
-            _buildShortcutTile(
-              context: context,
-              icon: LucideIcons.info,
-              iconColor: const Color(0xFF8B5CF6),
-              label: '关于我们',
-              palette: palette,
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const AboutPage()),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Row(
-          children: [
-            Container(
-              width: 3.5,
-              height: 14,
-              margin: const EdgeInsets.only(right: 8),
-              decoration: BoxDecoration(
-                color: HomePalette.accent,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            Text(
-              '阅读与视听统计',
-              style: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w700,
-                color: palette.ink,
-              ),
-            ),
-          ],
-        ),
-      ],
+      ),
     );
   }
+}
 
-  Widget _buildShortcutTile({
-    required BuildContext context,
-    required IconData icon,
-    required Color iconColor,
-    required String label,
-    required HomePalette palette,
-    required VoidCallback onTap,
-  }) {
-    return Expanded(
-      child: Material(
-        color: palette.surface,
-        borderRadius: BorderRadius.circular(14),
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(14),
-          child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: palette.line, width: 0.6),
+class _LocalIdentityPanel extends StatelessWidget {
+  const _LocalIdentityPanel();
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return ContentPanel(
+      key: const ValueKey('mine-local-identity'),
+      child: Row(
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(16),
+            child: Image.asset(
+              'assets/images/app_logo.webp',
+              width: 56,
+              height: 56,
+              fit: BoxFit.cover,
+              cacheWidth: (56 * MediaQuery.devicePixelRatioOf(context)).ceil(),
+              cacheHeight: (56 * MediaQuery.devicePixelRatioOf(context)).ceil(),
+              excludeFromSemantics: true,
             ),
+          ),
+          const SizedBox(width: 16),
+          Expanded(
             child: Column(
-              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    color: iconColor.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Icon(icon, size: 18, color: iconColor),
+                const Text(
+                  '什锦铺',
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 7),
                 Text(
-                  label,
+                  '本地阅读档案 · 小说、短剧、漫画与听书',
                   style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                    color: palette.ink,
+                    fontSize: 12,
+                    height: 1.6,
+                    color: scheme.onSurfaceVariant,
                   ),
                 ),
               ],
             ),
           ),
-        ),
+        ],
       ),
     );
   }

@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -10,10 +10,12 @@ import 'package:fqapp/pages/reader_page.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/listening_session.dart';
 import 'package:fqapp/services/reader_preferences.dart';
+import 'package:fqapp/services/reader_auto_read_speed.dart';
 import 'package:fqapp/widgets/reader/reader_chapter_layout.dart';
 import 'package:fqapp/widgets/reader/reader_paged_view.dart';
 
 import 'support/fakes.dart';
+import 'support/reader_settings_nav.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -45,7 +47,25 @@ void main() {
 
     test('unknown style names fall back to slide and the interval clamps', () {
       final preferences = ReaderPreferences(autoTurnSeconds: 999).normalized();
-      expect(preferences.autoTurnSeconds, 60);
+      expect(preferences.autoTurnSeconds, 120);
+      expect(
+        ReaderPreferences(autoTurnSeconds: 0).normalized().autoTurnSeconds,
+        1,
+      );
+      expect(
+        ReaderPreferences(autoTurnSeconds: 45).normalized().autoTurnSeconds,
+        40,
+      );
+      expect(readerAutoReadSpeedLevels, [120, 90, 60, 40, 30, 20, 10, 5, 1]);
+      for (
+        var position = 0;
+        position < readerAutoReadSpeedLevels.length;
+        position++
+      ) {
+        final seconds = readerAutoReadSpeedLevels[position];
+        expect(readerAutoReadSpeedPosition(seconds), position.toDouble());
+        expect(readerAutoReadSecondsAtPosition(position.toDouble()), seconds);
+      }
       expect(preferences.pageTurnStyle, ReaderPageTurnStyle.slide);
     });
   });
@@ -85,6 +105,62 @@ void main() {
   });
 
   group('paged view turn styles', () {
+    for (final pair in [
+      (ReaderPageTurnStyle.curl, ReaderPageTurnStyle.slide),
+      (ReaderPageTurnStyle.slide, ReaderPageTurnStyle.cover),
+      (ReaderPageTurnStyle.cover, ReaderPageTurnStyle.slide),
+    ]) {
+      testWidgets(
+        'switch ${pair.$1.name} to ${pair.$2.name} cancels the old turn',
+        (tester) async {
+          final style = ValueNotifier(pair.$1);
+          final layout = _layout();
+          var page = 0;
+          final key = GlobalKey<ReaderPagedViewState>();
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: ValueListenableBuilder<ReaderPageTurnStyle>(
+                  valueListenable: style,
+                  builder: (_, value, _) => ReaderPagedView(
+                    key: key,
+                    layout: layout,
+                    pageIndex: page,
+                    hasPreviousChapter: false,
+                    hasNextChapter: false,
+                    onPageChanged: (value) => page = value,
+                    onBoundary: (_) async {},
+                    onDragStart: () {},
+                    turnStyle: value,
+                    backgroundColor: Colors.white,
+                  ),
+                ),
+              ),
+            ),
+          );
+          var completed = false;
+          final oldTurn = key.currentState!
+              .turnPage(1)
+              .then((_) => completed = true);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 40));
+          style.value = pair.$2;
+          await tester.pump();
+          await tester.pump();
+          expect(completed, isTrue);
+          await oldTurn;
+          expect(key.currentState!.isTurning, isFalse);
+          final next = key.currentState!.turnPage(1);
+          await tester.pumpAndSettle();
+          await next;
+          expect(key.currentState!.currentPage, 1);
+          expect(tester.takeException(), isNull);
+          await tester.pumpWidget(const SizedBox.shrink());
+          style.dispose();
+        },
+      );
+    }
+
     Future<ReaderPagedViewState> pump(
       WidgetTester tester,
       ReaderPageTurnStyle style, {
@@ -121,6 +197,22 @@ void main() {
       }
       state = tester.state<ReaderPagedViewState>(find.byType(ReaderPagedView));
       return state;
+    }
+
+    for (final style in [
+      ReaderPageTurnStyle.slide,
+      ReaderPageTurnStyle.cover,
+    ]) {
+      testWidgets('${style.name} prepares the next page before the turn', (
+        tester,
+      ) async {
+        final pager = await pump(tester, style);
+        expect(pager.currentPage, 0);
+        expect(
+          find.byKey(const ValueKey('reader-text-page-1'), skipOffstage: false),
+          findsOneWidget,
+        );
+      });
     }
 
     testWidgets('none turns instantly while slide animates', (tester) async {
@@ -248,116 +340,149 @@ void main() {
   });
 
   group('reader behaviors', () {
-    testWidgets('volume keys turn pages when the toggle is on', (tester) async {
-      SharedPreferences.setMockInitialValues({
-        'reader_page_mode': 'paged',
-        'reader_volume_key_turn': true,
-        'reader_info_mode': 'detailed',
-      });
-      await tester.binding.setSurfaceSize(const Size(400, 800));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(
-        MaterialApp(
-          home: ReaderPage(
-            bookId: 'reader-test',
-            title: '测试书籍',
-            chapters: [
-              Chapter(itemId: 'c1', title: '第一章', volumeName: '正文'),
-              Chapter(itemId: 'c2', title: '第二章', volumeName: '正文'),
-            ],
-            startIndex: 0,
-            readerStore: MemoryReaderStore(),
-            chapterCache: MemoryChapterCache(),
-            chapterLoader: (chapter) async => List.generate(
-              60,
-              (index) => '第 $index 段。这是一段用于验证音量键翻页的测试正文。',
-            ).join('\n\n'),
+    for (final style in [ReaderPageTurnStyle.slide, ReaderPageTurnStyle.curl]) {
+      testWidgets('volume keys turn pages with ${style.name}', (tester) async {
+        SharedPreferences.setMockInitialValues({
+          'reader_page_mode': 'paged',
+          'reader_volume_key_turn': true,
+          'reader_page_turn_style': style.name,
+          'reader_info_mode': 'detailed',
+        });
+        await tester.binding.setSurfaceSize(const Size(400, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await pumpReaderWidget(
+          tester,
+          MaterialApp(
+            home: ReaderPage(
+              bookId: 'reader-test',
+              title: '测试书籍',
+              chapters: [
+                Chapter(itemId: 'c1', title: '第一章', volumeName: '正文'),
+                Chapter(itemId: 'c2', title: '第二章', volumeName: '正文'),
+              ],
+              startIndex: 0,
+              readerStore: MemoryReaderStore(),
+              chapterCache: MemoryChapterCache(),
+              chapterLoader: (chapter) async => List.generate(
+                60,
+                (index) => '第 $index 段。这是一段用于验证音量键翻页的测试正文。',
+              ).join('\n\n'),
+            ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      String pageNumber() =>
-          tester
-              .widget<Text>(find.byKey(const ValueKey('reader-page-number')))
-              .data ??
-          '';
-      expect(pageNumber(), contains('本章 1 /'));
-      // 音量键已由 HardwareKeyboard 改为原生 MethodChannel 回调
-      // （fqapp/volume-key），测试里没有原生端，改用平台通道模拟原生回调。
-      Future<void> sendVolumeKey(int direction) async {
-        await TestDefaultBinaryMessengerBinding
-            .instance
-            .defaultBinaryMessenger
-            .handlePlatformMessage(
-              'fqapp/volume-key',
-              const StandardMethodCodec().encodeMethodCall(
-                MethodCall('volumeKey', direction),
-              ),
-              (_) {},
-            );
-      }
+        );
+        await pumpReaderAndSettle(tester);
+        String pageNumber() =>
+            tester
+                .widget<Text>(find.byKey(const ValueKey('reader-page-number')))
+                .data ??
+            '';
+        expect(pageNumber(), contains('本章 1 /'));
+        // 音量键已由 HardwareKeyboard 改为原生 MethodChannel 回调
+        // （fqapp/volume-key），测试里没有原生端，改用平台通道模拟原生回调。
+        Future<void> sendVolumeKey(int direction) async {
+          await TestDefaultBinaryMessengerBinding
+              .instance
+              .defaultBinaryMessenger
+              .handlePlatformMessage(
+                'fqapp/volume-key',
+                const StandardMethodCodec().encodeMethodCall(
+                  MethodCall('volumeKey', direction),
+                ),
+                (_) {},
+              );
+        }
 
-      await sendVolumeKey(1);
-      await tester.pumpAndSettle();
-      expect(pageNumber(), contains('本章 2 /'));
-      await sendVolumeKey(-1);
-      await tester.pumpAndSettle();
-      expect(pageNumber(), contains('本章 1 /'));
-    });
-
-    testWidgets('auto turn advances on its timer and stops on tap', (
-      tester,
-    ) async {
-      SharedPreferences.setMockInitialValues({
-        'reader_page_mode': 'paged',
-        'reader_auto_turn_seconds': 3,
-        'reader_info_mode': 'detailed',
+        for (final (direction, page) in [(1, 2), (1, 3), (-1, 2), (-1, 1)]) {
+          await sendVolumeKey(direction);
+          await pumpReaderAndSettle(tester);
+          expect(pageNumber(), contains('本章 $page /'));
+        }
       });
-      await tester.binding.setSurfaceSize(const Size(400, 800));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(
-        MaterialApp(
-          home: ReaderPage(
-            bookId: 'reader-test',
-            title: '测试书籍',
-            chapters: [
-              Chapter(itemId: 'c1', title: '第一章', volumeName: '正文'),
-              Chapter(itemId: 'c2', title: '第二章', volumeName: '正文'),
-            ],
-            startIndex: 0,
-            readerStore: MemoryReaderStore(),
-            chapterCache: MemoryChapterCache(),
-            chapterLoader: (chapter) async => List.generate(
-              60,
-              (index) => '第 $index 段。这是一段用于验证自动翻页的测试正文。',
-            ).join('\n\n'),
+    }
+
+    testWidgets(
+      'auto read advances continuously on its ticker and stops on tap',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({
+          'reader_page_mode': 'paged',
+          'reader_auto_turn_seconds': 3,
+          'reader_info_mode': 'detailed',
+        });
+        await tester.binding.setSurfaceSize(const Size(400, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await pumpReaderWidget(
+          tester,
+          MaterialApp(
+            home: ReaderPage(
+              bookId: 'reader-test',
+              title: '测试书籍',
+              chapters: [
+                Chapter(itemId: 'c1', title: '第一章', volumeName: '正文'),
+                Chapter(itemId: 'c2', title: '第二章', volumeName: '正文'),
+              ],
+              startIndex: 0,
+              readerStore: MemoryReaderStore(),
+              chapterCache: MemoryChapterCache(),
+              chapterLoader: (chapter) async => List.generate(
+                60,
+                (index) => '第 $index 段。这是一段用于验证自动翻页的测试正文。',
+              ).join('\n\n'),
+            ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      String pageNumber() =>
-          tester
-              .widget<Text>(find.byKey(const ValueKey('reader-page-number')))
-              .data ??
-          '';
-      // Start from the menu.
-      await tester.tap(find.byKey(const ValueKey('reader-page-surface')));
-      await tester.pumpAndSettle();
-      await _openSettings(tester);
-      await tester.tap(find.byKey(const ValueKey('reader-auto-turn')));
-      await tester.pumpAndSettle();
-      final first = pageNumber();
-      await tester.pump(const Duration(seconds: 4));
-      await tester.pumpAndSettle();
-      expect(pageNumber(), isNot(first));
-      // Any tap stops the chain.
-      await tester.tap(find.byKey(const ValueKey('reader-page-surface')));
-      await tester.pumpAndSettle();
-      final stopped = pageNumber();
-      await tester.pump(const Duration(seconds: 4));
-      await tester.pumpAndSettle();
-      expect(pageNumber(), stopped);
-    });
+        );
+        await pumpReaderAndSettle(tester);
+        String pageNumber() =>
+            tester
+                .widget<Text>(find.byKey(const ValueKey('reader-page-number')))
+                .data ??
+            '';
+        // Start from the menu.
+        await tester.tap(find.byKey(const ValueKey('reader-page-surface')));
+        await tester.pumpAndSettle();
+        await _openSettings(tester);
+        // 自动翻页在「翻页」分类里。
+        await openReaderSettingsCategory(tester, 'turn');
+        await tester.tap(find.byKey(const ValueKey('reader-auto-turn')));
+        await tester.pump(const Duration(milliseconds: 350));
+        // Starting waits for the settings route's overlay to be removed.
+        for (var frame = 0; frame < 20; frame++) {
+          await tester.pump(const Duration(milliseconds: 50));
+          if (tester
+                  .widget<ReaderPagedView>(find.byType(ReaderPagedView))
+                  .autoReadProgress !=
+              null) {
+            break;
+          }
+        }
+        final first = pageNumber();
+        double progress() => tester
+            .widget<ReaderPagedView>(find.byType(ReaderPagedView))
+            .autoReadProgress!
+            .value;
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(progress(), greaterThan(0));
+        expect(pageNumber(), first, reason: '揭幕中途尚未提交整页');
+        final partial = progress();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(progress(), greaterThan(partial));
+        for (var frame = 0; frame < 12; frame++) {
+          await tester.pump(const Duration(milliseconds: 250));
+        }
+        expect(pageNumber(), isNot(first));
+        await tester.tap(find.byKey(const ValueKey('reader-page-surface')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('reader-auto-read-stop')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('reader-auto-read-sheet')),
+          findsNothing,
+        );
+        final stopped = pageNumber();
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pumpAndSettle();
+        expect(pageNumber(), stopped);
+      },
+    );
   });
 }
 
@@ -377,10 +502,14 @@ ReaderChapterLayout _layout() => ReaderChapterLayout(
   ),
 );
 
-/// Expands the 设置 section of the reading menu. The section keeps its state
-/// across chapter changes, so this is a no-op while it is already open.
+/// 从阅读菜单的「外观」直接打开阅读设置面板。
 Future<void> _openSettings(WidgetTester tester) async {
-  if (find.byTooltip('上一章').evaluate().isNotEmpty) return;
+  if (find
+      .byKey(const ValueKey('reader-settings-close'))
+      .evaluate()
+      .isNotEmpty) {
+    return;
+  }
   await tester.tap(find.byKey(const ValueKey('reader-settings')));
   await tester.pumpAndSettle();
 }

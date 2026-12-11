@@ -1,6 +1,13 @@
-import 'package:flutter/material.dart';
+import 'dart:ui' show PlatformDispatcher;
+
+import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'app_style_tokens.dart';
+import 'app_theme_style.dart';
 
 /// Persisted theme-mode preference key: 'theme_mode' = 'light'|'dark'|'system'.
+/// 墨水屏是第四种外观，单独存 [einkModeKey]。
 const themeModeKey = 'theme_mode';
 
 /// Brand seed color for the whole app (also used by the player slider and
@@ -13,14 +20,72 @@ final ValueNotifier<ThemeMode> themeModeNotifier = ValueNotifier(
   ThemeMode.system,
 );
 
+const themeTransitionEnabledKey = 'theme_transition_enabled';
+
+/// Device-local preference; e-ink and reduced motion override it without
+/// changing the saved choice.
+final ValueNotifier<bool> themeTransitionEnabledNotifier = ValueNotifier(true);
+
 /// Persisted e-ink mode key: 'eink_mode' = bool.
-/// #15/#9：墨水屏模式。开启时全应用纯黑白、无毛玻璃、无过渡动画，
-/// 避免墨水屏量化灰阶 / 残影。关闭后恢复原主题。
+/// #15/#9：墨水屏模式（设置 → 外观 → 主题模式的第四项）。开启时全应用
+/// 纯黑白、无毛玻璃、无过渡动画，避免墨水屏量化灰阶 / 残影。切回其它
+/// 主题即恢复。
 const einkModeKey = 'eink_mode';
 
 /// Global e-ink mode notifier; the settings page writes it, MaterialApp
 /// rebuilds with the e-ink theme.
 final ValueNotifier<bool> einkModeNotifier = ValueNotifier(false);
+
+/// Persisted OLED pure-black key: 'oled_mode' = bool.
+/// OLED 模式：大面积底色用纯黑省电；卡片 / 弹层等交互表面保持近黑 + 描边，
+/// 避免纯黑把文字、图标和纯黑海报一起吞掉。只在深色外观下生效（跟随系统
+/// 时看系统亮度），与墨水屏互斥。
+const oledModeKey = 'oled_mode';
+
+/// Global OLED mode notifier; the settings page writes it, MaterialApp
+/// rebuilds with the pure-black palette.
+final ValueNotifier<bool> oledModeNotifier = ValueNotifier(false);
+
+/// Settings and quick actions share one appearance preference and persistence path.
+Future<void> setAppAppearance({
+  required ThemeMode mode,
+  bool eink = false,
+}) async {
+  einkModeNotifier.value = eink;
+  themeModeNotifier.value = mode;
+  // E-ink cannot display the OLED palette; retain the existing mutual exclusion.
+  if (eink) oledModeNotifier.value = false;
+  final sp = await SharedPreferences.getInstance();
+  final modeSaved = await sp.setString(themeModeKey, mode.name);
+  final einkSaved = await sp.setBool(einkModeKey, eink);
+  final oledSaved = eink ? await sp.setBool(oledModeKey, false) : true;
+  if (!modeSaved || !einkSaved || !oledSaved) {
+    throw StateError('Appearance preference was not saved');
+  }
+}
+
+/// 当前外观实际是不是深色：墨水屏恒为浅色（纯黑白），跟随系统时取系统亮度。
+/// [systemBrightness] 供设置页传入 `MediaQuery.platformBrightnessOf(context)`，
+/// 这样系统切换深浅色时页面会跟着重建；其余调用方省略即可。
+bool isDarkAppearance({Brightness? systemBrightness}) {
+  if (einkModeNotifier.value) return false;
+  switch (themeModeNotifier.value) {
+    case ThemeMode.light:
+      return false;
+    case ThemeMode.dark:
+      return true;
+    case ThemeMode.system:
+      return (systemBrightness ??
+              PlatformDispatcher.instance.platformBrightness) ==
+          Brightness.dark;
+  }
+}
+
+/// OLED 纯黑当前是否生效：开关打开并且外观确实处于深色。深色以外的外观
+/// 忽略该开关，阅读页 / 首页色板都按它取纯黑白板。
+bool oledActive({Brightness? systemBrightness}) =>
+    oledModeNotifier.value &&
+    isDarkAppearance(systemBrightness: systemBrightness);
 
 /// No page transition: e-ink screens ghost on every animated frame, so
 /// route changes must swap instantly instead of sliding / fading.
@@ -164,6 +229,19 @@ class AppTheme {
         thickness: 0.6,
         space: 1,
       ),
+      // The popup menu is a surface like any other; on e-ink that means white
+      // with a black hairline, and it keeps the light theme's rounding so the
+      // control does not change shape between devices.
+      popupMenuTheme: const PopupMenuThemeData(
+        color: Colors.white,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        shadowColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(Radius.circular(16)),
+          side: BorderSide(color: Colors.black, width: 0.6),
+        ),
+      ),
       listTileTheme: const ListTileThemeData(
         contentPadding: EdgeInsets.symmetric(horizontal: 16, vertical: 2),
         dense: false,
@@ -186,58 +264,123 @@ class AppTheme {
   static ThemeData createTheme(
     Brightness brightness, {
     bool einkMode = false,
+    bool oledMode = false,
+    AppThemeStyle style = AppThemeStyle.archive,
   }) {
-    if (einkMode) return _createEinkTheme();
+    final tokens = AppStyleTokens.forStyle(style);
+    if (einkMode) {
+      return _createEinkTheme().copyWith(extensions: [tokens]);
+    }
     final isDark = brightness == Brightness.dark;
-    final primary = isDark ? accentDark : accent;
-    final canvas = isDark ? const Color(0xFF151517) : const Color(0xFFFCFAF7);
-    final surface = isDark ? const Color(0xFF242427) : Colors.white;
-    final surfaceContainerLow =
-        isDark ? const Color(0xFF1C1C1F) : const Color(0xFFF7F5F0);
-    final surfaceContainer =
-        isDark ? const Color(0xFF242428) : const Color(0xFFF2EFE9);
-    final surfaceContainerHigh =
-        isDark ? const Color(0xFF2C2C32) : const Color(0xFFEBE7DF);
-    final ink = isDark ? const Color(0xFFF5F1EB) : const Color(0xFF262522);
-    final muted = isDark ? const Color(0xFFA7A39E) : const Color(0xFF706C66);
-    final line = isDark ? const Color(0xFF333336) : const Color(0xFFE8E4DE);
+    // OLED 纯黑只在深色下成立；浅色模式忽略该开关。
+    final oled = oledMode && isDark;
+    final study = style == AppThemeStyle.study;
+    // 书斋主色黛青；其余主题保持品牌橙。
+    final primary = study
+        ? (isDark ? const Color(0xFF7FA9B0) : const Color(0xFF3E6A72))
+        : (isDark ? accentDark : accent);
+    // 浅色画布与 HomePalette.canvas 同取档案纸 #F4F3EF（2026-11 首页重做）。
+    // 只设 body 色的页面 AppBar（取 canvas）与 body 必须同色，否则拼成两截；
+    // 深色 / OLED / 墨水屏本来就与 HomePalette.canvas 一致。
+    final minimal = style == AppThemeStyle.minimal;
+    final canvas = oled
+        ? Colors.black
+        : minimal
+        ? (isDark ? const Color(0xFF111113) : const Color(0xFFF2F3F5))
+        : study
+        ? (isDark ? const Color(0xFF17191A) : const Color(0xFFF5F1E8))
+        : style == AppThemeStyle.classic
+        ? (isDark ? const Color(0xFF151517) : const Color(0xFFF6F6F6))
+        : (isDark ? const Color(0xFF191919) : const Color(0xFFF4F3EF));
+    final surface = oled
+        ? const Color(0xFF0C0C0E)
+        : minimal
+        ? (isDark ? const Color(0xFF1B1B1E) : Colors.white)
+        : study
+        ? (isDark ? const Color(0xFF222527) : const Color(0xFFFBF8F2))
+        : (isDark ? const Color(0xFF242427) : Colors.white);
+    final surfaceContainerLow = oled
+        ? const Color(0xFF121215)
+        : minimal
+        ? (isDark ? const Color(0xFF161619) : const Color(0xFFF7F8FA))
+        : (isDark ? const Color(0xFF1C1C1F) : const Color(0xFFF7F5F0));
+    final surfaceContainer = oled
+        ? const Color(0xFF17171A)
+        : minimal
+        ? (isDark ? const Color(0xFF202024) : const Color(0xFFECEEF2))
+        : (isDark ? const Color(0xFF242428) : const Color(0xFFF2EFE9));
+    final surfaceContainerHigh = oled
+        ? const Color(0xFF1F1F23)
+        : minimal
+        ? (isDark ? const Color(0xFF28282D) : const Color(0xFFE5E7EB))
+        : (isDark ? const Color(0xFF2C2C32) : const Color(0xFFEBE7DF));
+    final ink = minimal
+        ? (isDark ? const Color(0xFFF4F4F5) : const Color(0xFF111827))
+        : study
+        ? (isDark ? const Color(0xFFEEE9E0) : const Color(0xFF2B2A27))
+        : (isDark ? const Color(0xFFF5F1EB) : const Color(0xFF262522));
+    final muted = minimal
+        ? (isDark ? const Color(0xFF9A9AA2) : const Color(0xFF6B7280))
+        : study
+        ? (isDark ? const Color(0xFFA8A39B) : const Color(0xFF75706A))
+        : (isDark ? const Color(0xFFA7A39E) : const Color(0xFF706C66));
+    final line = oled
+        ? (minimal ? const Color(0xFF27272C) : const Color(0xFF2E2E34))
+        : minimal
+        ? (isDark ? const Color(0xFF2C2C31) : const Color(0xFFE5E7EB))
+        : study
+        ? (isDark ? const Color(0xFF34383A) : const Color(0xFFE4DDD0))
+        : (isDark ? const Color(0xFF333336) : const Color(0xFFE8E4DE));
 
     final scheme = ColorScheme(
       brightness: brightness,
       primary: primary,
       onPrimary: Colors.white,
-      primaryContainer:
-          isDark ? const Color(0xFF381C17) : const Color(0xFFFFECE8),
-      onPrimaryContainer:
-          isDark ? const Color(0xFFFFDAD4) : const Color(0xFF410002),
+      primaryContainer: isDark
+          ? const Color(0xFF381C17)
+          : const Color(0xFFFFECE8),
+      onPrimaryContainer: isDark
+          ? const Color(0xFFFFDAD4)
+          : const Color(0xFF410002),
       secondary: isDark ? const Color(0xFFE5806B) : const Color(0xFFD3513B),
       onSecondary: Colors.white,
-      secondaryContainer:
-          isDark ? const Color(0xFF33201C) : const Color(0xFFFFECE5),
-      onSecondaryContainer:
-          isDark ? const Color(0xFFFFDAD2) : const Color(0xFF3C0E07),
+      secondaryContainer: isDark
+          ? const Color(0xFF33201C)
+          : const Color(0xFFFFECE5),
+      onSecondaryContainer: isDark
+          ? const Color(0xFFFFDAD2)
+          : const Color(0xFF3C0E07),
       tertiary: isDark ? const Color(0xFF7DB3EC) : const Color(0xFF4A90D9),
       onTertiary: Colors.white,
       surface: surface,
       onSurface: ink,
-      surfaceContainerLowest: isDark ? const Color(0xFF0F0F11) : Colors.white,
+      surfaceContainerLowest: oled
+          ? Colors.black
+          : (isDark ? const Color(0xFF0F0F11) : Colors.white),
       surfaceContainerLow: surfaceContainerLow,
       surfaceContainer: surfaceContainer,
       surfaceContainerHigh: surfaceContainerHigh,
-      surfaceContainerHighest:
-          isDark ? const Color(0xFF34343A) : const Color(0xFFE4DFD6),
+      surfaceContainerHighest: oled
+          ? const Color(0xFF27272C)
+          : (isDark ? const Color(0xFF34343A) : const Color(0xFFE4DFD6)),
       onSurfaceVariant: muted,
-      outline: isDark ? const Color(0xFF7A7670) : const Color(0xFF9E9A92),
-      outlineVariant: line,
+      outline: oled
+          ? const Color(0xFF8A867F)
+          : (isDark ? const Color(0xFF7A7670) : const Color(0xFF9E9A92)),
+      // 描边比卡片底色亮一档：纯黑画布上仍能看出卡片 / 弹层边界。
+      outlineVariant: oled ? const Color(0xFF3F3F47) : line,
       error: isDark ? const Color(0xFFFFB4AB) : const Color(0xFFBA1A1A),
       onError: isDark ? const Color(0xFF690005) : Colors.white,
-      errorContainer:
-          isDark ? const Color(0xFF93000A) : const Color(0xFFFFDAD6),
-      onErrorContainer:
-          isDark ? const Color(0xFFFFDAD6) : const Color(0xFF410002),
+      errorContainer: isDark
+          ? const Color(0xFF93000A)
+          : const Color(0xFFFFDAD6),
+      onErrorContainer: isDark
+          ? const Color(0xFFFFDAD6)
+          : const Color(0xFF410002),
     );
 
     return ThemeData(
+      extensions: [tokens],
       colorScheme: scheme,
       useMaterial3: true,
       scaffoldBackgroundColor: canvas,
@@ -278,11 +421,7 @@ class AppTheme {
           fontWeight: FontWeight.w600,
           color: ink,
         ),
-        contentTextStyle: TextStyle(
-          fontSize: 14,
-          color: muted,
-          height: 1.4,
-        ),
+        contentTextStyle: TextStyle(fontSize: 14, color: muted, height: 1.4),
       ),
       bottomSheetTheme: BottomSheetThemeData(
         backgroundColor: surface,
@@ -294,10 +433,21 @@ class AppTheme {
         dragHandleColor: line,
         dragHandleSize: const Size(36, 4),
       ),
-      dividerTheme: DividerThemeData(
-        color: line,
-        thickness: 0.6,
-        space: 1,
+      dividerTheme: DividerThemeData(color: line, thickness: 0.6, space: 1),
+      // `PopupMenuButton` reads its shape from here, so the popup menus take
+      // the same fill, hairline and corner radius as the cards around them.
+      // `DropdownButton` does not: it draws its own menu with a 2dp radius and
+      // no theme lookup at all, which is why the dropdowns need the shared
+      // `AppDropdown` wrapper instead of a theme entry.
+      popupMenuTheme: PopupMenuThemeData(
+        color: surface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        shadowColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: line, width: 0.6),
+        ),
       ),
       listTileTheme: ListTileThemeData(
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
@@ -307,16 +457,14 @@ class AppTheme {
           fontWeight: FontWeight.w500,
           color: ink,
         ),
-        subtitleTextStyle: TextStyle(
-          fontSize: 12.5,
-          color: muted,
-        ),
+        subtitleTextStyle: TextStyle(fontSize: 12.5, color: muted),
       ),
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        backgroundColor:
-            isDark ? const Color(0xFF2C2C30) : const Color(0xFF2C2825),
+        backgroundColor: isDark
+            ? const Color(0xFF2C2C30)
+            : const Color(0xFF2C2825),
         contentTextStyle: const TextStyle(fontSize: 13, color: Colors.white),
       ),
     );

@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:flutter/services.dart';
 
-/// 小米 FairMemory 与 iOS UIKit 内存警告的 Dart 对端。
+/// 小米澎湃 OS 公平运行内存适配（原生侧 `FairMemoryPlugin` 的 Dart 对端）。
 ///
 /// 系统在应用内存触达预警线时发 TRIM 广播，在触达查杀线时发 KILL 广播；
 /// 原生侧转发到这里，处理完返回是否处理成功，原生侧再通过 Binder 回系统
@@ -18,7 +18,7 @@ import 'package:flutter/services.dart';
 ///   `_persistProgress` 登记进来；各页平时已在翻页 / 定位变化时持续保存，
 ///   这里只是补“被杀前最后一刷”，避免丢最近几秒的进度。
 ///
-/// iOS 只发 TRIM；不承诺终止前通知。普通进度持续保存，生命周期额外刷盘。
+/// 只在小米澎湃 OS 上生效：其他系统永远不发这两个广播，服务只是空转。
 class FairMemoryService {
   static final FairMemoryService instance = FairMemoryService._();
 

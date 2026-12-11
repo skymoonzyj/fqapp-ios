@@ -4,7 +4,6 @@
 // ignore_for_file: unused_import, unused_element, unnecessary_import, duplicate_ignore, invalid_use_of_internal_member, annotate_overrides, non_constant_identifier_names, curly_braces_in_flow_control_structures, prefer_const_literals_to_create_immutables, unused_field
 
 import 'api.dart';
-import 'api/media.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'frb_generated.dart';
@@ -65,7 +64,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1024408882;
+  int get rustContentHash => -284957787;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -87,17 +86,8 @@ abstract class RustLibApi extends BaseApi {
     required String filterPath,
     required String runtimeDir,
     required int port,
+    required bool lanShare,
     required String mockUpstreamOrigin,
-  });
-
-  Future<bool> crateApiMediaMediaCancel({required String requestId});
-
-  Future<void> crateApiMediaMediaClose({required MediaSessionRef session});
-
-  Future<MediaSession> crateApiMediaMediaCreate({
-    required String requestId,
-    required MediaSource source,
-    Uint8List? key,
   });
 
   Future<BridgeResponse> crateApiRequest({
@@ -190,6 +180,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required String filterPath,
     required String runtimeDir,
     required int port,
+    required bool lanShare,
     required String mockUpstreamOrigin,
   }) {
     return handler.executeNormal(
@@ -201,6 +192,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_String(filterPath, serializer);
           sse_encode_String(runtimeDir, serializer);
           sse_encode_u_16(port, serializer);
+          sse_encode_bool(lanShare, serializer);
           sse_encode_String(mockUpstreamOrigin, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
@@ -220,6 +212,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           filterPath,
           runtimeDir,
           port,
+          lanShare,
           mockUpstreamOrigin,
         ],
         apiImpl: this,
@@ -235,100 +228,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       "filterPath",
       "runtimeDir",
       "port",
+      "lanShare",
       "mockUpstreamOrigin",
     ],
-  );
-
-  @override
-  Future<bool> crateApiMediaMediaCancel({required String requestId}) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(requestId, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 4,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_bool,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiMediaMediaCancelConstMeta,
-        argValues: [requestId],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiMediaMediaCancelConstMeta =>
-      const TaskConstMeta(debugName: "media_cancel", argNames: ["requestId"]);
-
-  @override
-  Future<void> crateApiMediaMediaClose({required MediaSessionRef session}) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_box_autoadd_media_session_ref(session, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 5,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
-          decodeErrorData: sse_decode_media_error,
-        ),
-        constMeta: kCrateApiMediaMediaCloseConstMeta,
-        argValues: [session],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiMediaMediaCloseConstMeta =>
-      const TaskConstMeta(debugName: "media_close", argNames: ["session"]);
-
-  @override
-  Future<MediaSession> crateApiMediaMediaCreate({
-    required String requestId,
-    required MediaSource source,
-    Uint8List? key,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_String(requestId, serializer);
-          sse_encode_box_autoadd_media_source(source, serializer);
-          sse_encode_opt_list_prim_u_8_strict(key, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 6,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_media_session,
-          decodeErrorData: sse_decode_media_error,
-        ),
-        constMeta: kCrateApiMediaMediaCreateConstMeta,
-        argValues: [requestId, source, key],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiMediaMediaCreateConstMeta => const TaskConstMeta(
-    debugName: "media_create",
-    argNames: ["requestId", "source", "key"],
   );
 
   @override
@@ -353,7 +255,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 7,
+            funcId: 4,
             port: port_,
           );
         },
@@ -382,7 +284,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 8,
+            funcId: 5,
             port: port_,
           );
         },
@@ -410,7 +312,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 9,
+            funcId: 6,
             port: port_,
           );
         },
@@ -437,7 +339,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 10,
+            funcId: 7,
             port: port_,
           );
         },
@@ -464,7 +366,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 11,
+            funcId: 8,
             port: port_,
           );
         },
@@ -491,7 +393,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 12,
+            funcId: 9,
             port: port_,
           );
         },
@@ -519,18 +421,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   bool dco_decode_bool(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as bool;
-  }
-
-  @protected
-  MediaSessionRef dco_decode_box_autoadd_media_session_ref(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return dco_decode_media_session_ref(raw);
-  }
-
-  @protected
-  MediaSource dco_decode_box_autoadd_media_source(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return dco_decode_media_source(raw);
   }
 
   @protected
@@ -565,72 +455,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  MediaError dco_decode_media_error(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
-    return MediaError(
-      code: dco_decode_String(arr[0]),
-      message: dco_decode_String(arr[1]),
-    );
-  }
-
-  @protected
-  MediaSession dco_decode_media_session(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 4)
-      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
-    return MediaSession(
-      session: dco_decode_media_session_ref(arr[0]),
-      playbackUrl: dco_decode_String(arr[1]),
-      contentLength: dco_decode_u_64(arr[2]),
-      contentType: dco_decode_String(arr[3]),
-    );
-  }
-
-  @protected
-  MediaSessionRef dco_decode_media_session_ref(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
-    return MediaSessionRef(
-      id: dco_decode_String(arr[0]),
-      generation: dco_decode_u_64(arr[1]),
-    );
-  }
-
-  @protected
-  MediaSource dco_decode_media_source(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    switch (raw[0]) {
-      case 0:
-        return MediaSource_RemoteHttps(url: dco_decode_String(raw[1]));
-      case 1:
-        return MediaSource_LocalFile(path: dco_decode_String(raw[1]));
-      default:
-        throw Exception("unreachable");
-    }
-  }
-
-  @protected
-  Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return raw == null ? null : dco_decode_list_prim_u_8_strict(raw);
-  }
-
-  @protected
   int dco_decode_u_16(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as int;
-  }
-
-  @protected
-  BigInt dco_decode_u_64(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return dcoDecodeU64(raw);
   }
 
   @protected
@@ -656,22 +483,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   bool sse_decode_bool(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getUint8() != 0;
-  }
-
-  @protected
-  MediaSessionRef sse_decode_box_autoadd_media_session_ref(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    return (sse_decode_media_session_ref(deserializer));
-  }
-
-  @protected
-  MediaSource sse_decode_box_autoadd_media_source(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    return (sse_decode_media_source(deserializer));
   }
 
   @protected
@@ -708,74 +519,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  MediaError sse_decode_media_error(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_code = sse_decode_String(deserializer);
-    var var_message = sse_decode_String(deserializer);
-    return MediaError(code: var_code, message: var_message);
-  }
-
-  @protected
-  MediaSession sse_decode_media_session(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_session = sse_decode_media_session_ref(deserializer);
-    var var_playbackUrl = sse_decode_String(deserializer);
-    var var_contentLength = sse_decode_u_64(deserializer);
-    var var_contentType = sse_decode_String(deserializer);
-    return MediaSession(
-      session: var_session,
-      playbackUrl: var_playbackUrl,
-      contentLength: var_contentLength,
-      contentType: var_contentType,
-    );
-  }
-
-  @protected
-  MediaSessionRef sse_decode_media_session_ref(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_id = sse_decode_String(deserializer);
-    var var_generation = sse_decode_u_64(deserializer);
-    return MediaSessionRef(id: var_id, generation: var_generation);
-  }
-
-  @protected
-  MediaSource sse_decode_media_source(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    var tag_ = sse_decode_i_32(deserializer);
-    switch (tag_) {
-      case 0:
-        var var_url = sse_decode_String(deserializer);
-        return MediaSource_RemoteHttps(url: var_url);
-      case 1:
-        var var_path = sse_decode_String(deserializer);
-        return MediaSource_LocalFile(path: var_path);
-      default:
-        throw UnimplementedError('');
-    }
-  }
-
-  @protected
-  Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    if (sse_decode_bool(deserializer)) {
-      return (sse_decode_list_prim_u_8_strict(deserializer));
-    } else {
-      return null;
-    }
-  }
-
-  @protected
   int sse_decode_u_16(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getUint16();
-  }
-
-  @protected
-  BigInt sse_decode_u_64(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    return deserializer.buffer.getBigUint64();
   }
 
   @protected
@@ -805,24 +551,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   void sse_encode_bool(bool self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putUint8(self ? 1 : 0);
-  }
-
-  @protected
-  void sse_encode_box_autoadd_media_session_ref(
-    MediaSessionRef self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_media_session_ref(self, serializer);
-  }
-
-  @protected
-  void sse_encode_box_autoadd_media_source(
-    MediaSource self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_media_source(self, serializer);
   }
 
   @protected
@@ -865,67 +593,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_media_error(MediaError self, SseSerializer serializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_String(self.code, serializer);
-    sse_encode_String(self.message, serializer);
-  }
-
-  @protected
-  void sse_encode_media_session(MediaSession self, SseSerializer serializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_media_session_ref(self.session, serializer);
-    sse_encode_String(self.playbackUrl, serializer);
-    sse_encode_u_64(self.contentLength, serializer);
-    sse_encode_String(self.contentType, serializer);
-  }
-
-  @protected
-  void sse_encode_media_session_ref(
-    MediaSessionRef self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_String(self.id, serializer);
-    sse_encode_u_64(self.generation, serializer);
-  }
-
-  @protected
-  void sse_encode_media_source(MediaSource self, SseSerializer serializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    switch (self) {
-      case MediaSource_RemoteHttps(url: final url):
-        sse_encode_i_32(0, serializer);
-        sse_encode_String(url, serializer);
-      case MediaSource_LocalFile(path: final path):
-        sse_encode_i_32(1, serializer);
-        sse_encode_String(path, serializer);
-    }
-  }
-
-  @protected
-  void sse_encode_opt_list_prim_u_8_strict(
-    Uint8List? self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    sse_encode_bool(self != null, serializer);
-    if (self != null) {
-      sse_encode_list_prim_u_8_strict(self, serializer);
-    }
-  }
-
-  @protected
   void sse_encode_u_16(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putUint16(self);
-  }
-
-  @protected
-  void sse_encode_u_64(BigInt self, SseSerializer serializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    serializer.buffer.putBigUint64(self);
   }
 
   @protected

@@ -3,8 +3,6 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:hive_ce/hive.dart';
 
-import 'encrypted_hive.dart';
-
 /// One locally saved 划线: a paragraph the reader marked, kept on the device.
 @immutable
 class ReaderUnderline {
@@ -31,10 +29,8 @@ class ReaderUnderline {
   });
 
   /// See [paragraphUnderlineId].
-  int get id => paragraphUnderlineId(
-    paraIndex: paraIndex,
-    blockIndex: blockIndex,
-  );
+  int get id =>
+      paragraphUnderlineId(paraIndex: paraIndex, blockIndex: blockIndex);
 
   String get key => ReaderUnderlineStore.keyFor(
     bookId: bookId,
@@ -99,12 +95,24 @@ class ReaderRangeUnderline {
   final String bookId;
   final String chapterId;
 
-  /// Offsets into the chapter's display text — the same space as
-  /// `ReaderContentBlock.start`, see [ReaderUnderlineStore.rangeKeyFor].
+  /// Offsets into the original chapter text (the untransformed v2 layout).
+  /// The reader maps display selections back before saving, so changing
+  /// replacement rules does not move stored marks onto unrelated text.
   final int start;
   final int end;
   final String text;
   final int createdAt;
+
+  /// Display-only marks (AI edits) can use a dotted stroke. User underlines
+  /// always stay solid and are persisted without this flag.
+  final bool dashed;
+
+  /// True for a zero-width AI deletion marker. [start] and [end] are the same
+  /// display offset; the painter draws a caret there instead of a glyph range.
+  final bool deletion;
+
+  /// Optional in-memory payload for display-only AI marks.
+  final Object? payload;
 
   const ReaderRangeUnderline({
     required this.bookId,
@@ -113,6 +121,9 @@ class ReaderRangeUnderline {
     required this.end,
     required this.text,
     this.createdAt = 0,
+    this.dashed = false,
+    this.deletion = false,
+    this.payload,
   });
 
   bool get isEmpty => end <= start;
@@ -123,8 +134,7 @@ class ReaderRangeUnderline {
 
   /// True when the selection sits entirely inside this mark, so removing it
   /// cannot cut through an unrelated underline.
-  bool contains(int start, int end) =>
-      this.start <= start && end <= this.end;
+  bool contains(int start, int end) => this.start <= start && end <= this.end;
 
   String get key => ReaderUnderlineStore.rangeKeyFor(
     bookId: bookId,
@@ -177,6 +187,11 @@ class ReaderRangeUnderline {
 /// endpoint, so this stays on the device. Identity is (book, chapter,
 /// paragraph), and a paragraph's id wins over its ordinal because titles and
 /// pictures can shift the ordinal between parses.
+typedef ReaderUnderlineSnapshot = ({
+  List<ReaderUnderline> paragraphs,
+  List<ReaderRangeUnderline> selections,
+});
+
 class ReaderUnderlineStore {
   ReaderUnderlineStore({HiveInterface? hive, this.maxEntries = 2000})
     : _hive = hive ?? Hive;
@@ -232,8 +247,7 @@ class ReaderUnderlineStore {
     try {
       // Hive throws synchronously when it has no directory yet, so the call
       // itself has to sit inside the guard, not only its await.
-      final pending =
-          _opening ??= EncryptedHive.openBox<dynamic>(_hive, _boxName);
+      final pending = _opening ??= _hive.openBox<dynamic>(_boxName);
       final box = await pending;
       if (box.isOpen) return box;
       _opening = null;
@@ -276,6 +290,42 @@ class ReaderUnderlineStore {
         return out;
       }, onUnavailable: const {});
 
+  /// Book-wide reads for the notes panel. Unlike the chapter paint path,
+  /// unavailable storage is an error, so it is never presented as no notes.
+  Future<List<ReaderUnderline>> loadBook(String bookId) => _serialize(
+    (box) async {
+      final out = <ReaderUnderline>[];
+      for (final raw in box.values) {
+        final entry = ReaderUnderline.fromMap(raw);
+        final range = ReaderRangeUnderline.fromMap(raw);
+        if (entry == null && range == null) {
+          throw const FormatException('划线记录无法读取');
+        }
+        if (entry?.bookId == bookId) out.add(entry!);
+      }
+      return out;
+    },
+    onUnavailable: const [],
+    failWhenUnavailable: true,
+  );
+
+  Future<List<ReaderRangeUnderline>> loadBookRanges(String bookId) =>
+      _serialize(
+        (box) async {
+          final out = <ReaderRangeUnderline>[];
+          for (final raw in box.values) {
+            final entry = ReaderRangeUnderline.fromMap(raw);
+            if (entry == null && ReaderUnderline.fromMap(raw) == null) {
+              throw const FormatException('划线记录无法读取');
+            }
+            if (entry?.bookId == bookId) out.add(entry!);
+          }
+          return out;
+        },
+        onUnavailable: const [],
+        failWhenUnavailable: true,
+      );
+
   Future<void> add(ReaderUnderline underline) => _serialize(
     (box) async {
       await box.put(underline.key, underline.toMap());
@@ -283,6 +333,52 @@ class ReaderUnderlineStore {
       changes.value++;
     },
     onUnavailable: null,
+    failWhenUnavailable: true,
+  );
+
+  Future<ReaderUnderlineSnapshot> backupSnapshot() => _serialize(
+    (box) async {
+      final paragraphs = <ReaderUnderline>[];
+      final selections = <ReaderRangeUnderline>[];
+      for (final raw in box.values) {
+        final paragraph = ReaderUnderline.fromMap(raw);
+        final selection = ReaderRangeUnderline.fromMap(raw);
+        if (paragraph != null) {
+          paragraphs.add(paragraph);
+        } else if (selection != null) {
+          selections.add(selection);
+        } else {
+          throw const FormatException('划线记录无法读取');
+        }
+      }
+      return (paragraphs: paragraphs, selections: selections);
+    },
+    onUnavailable: (paragraphs: const [], selections: const []),
+    failWhenUnavailable: true,
+  );
+
+  Future<int> mergeBackup(
+    Iterable<ReaderUnderline> paragraphs,
+    Iterable<ReaderRangeUnderline> selections, {
+    bool dryRun = false,
+  }) => _serialize(
+    (box) async {
+      final missing = {
+        for (final mark in paragraphs)
+          if (!box.containsKey(mark.key)) mark.key: mark.toMap(),
+        for (final mark in selections)
+          if (!box.containsKey(mark.key)) mark.key: mark.toMap(),
+      };
+      if (missing.isNotEmpty && box.length + missing.length > maxEntries) {
+        throw StateError('恢复后会超过 $maxEntries 条划线上限');
+      }
+      if (!dryRun && missing.isNotEmpty) {
+        await box.putAll(missing);
+        changes.value++;
+      }
+      return missing.length;
+    },
+    onUnavailable: 0,
     failWhenUnavailable: true,
   );
 
@@ -303,9 +399,7 @@ class ReaderUnderlineStore {
     if (box.length <= maxEntries) return;
     final oldest = box.keys.toList()
       ..sort(
-        (a, b) => _createdAtOf(
-          box.get(a),
-        ).compareTo(_createdAtOf(box.get(b))),
+        (a, b) => _createdAtOf(box.get(a)).compareTo(_createdAtOf(box.get(b))),
       );
     await box.deleteAll(oldest.take(box.length - maxEntries));
   }
@@ -334,16 +428,4 @@ class ReaderUnderlineStore {
     onUnavailable: null,
     failWhenUnavailable: true,
   );
-
-  Future<void> clearBook(String bookId) => _serialize((box) async {
-    final doomed = <dynamic>[];
-    for (final key in box.keys) {
-      final raw = box.get(key);
-      final book = ReaderUnderline.fromMap(raw)?.bookId ??
-          ReaderRangeUnderline.fromMap(raw)?.bookId;
-      if (book == bookId) doomed.add(key);
-    }
-    if (doomed.isNotEmpty) await box.deleteAll(doomed);
-    changes.value++;
-  }, onUnavailable: null);
 }

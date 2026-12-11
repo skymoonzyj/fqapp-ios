@@ -38,6 +38,9 @@
 -keep class com.fqapp.fqapp.NativeVideoOutput { *; }
 -keep class com.fqapp.fqapp.ReaderBrightnessSession { *; }
 
+# Issue #551: exported audio logs must identify WSOLA EOS checks without a mapping file.
+-keep class com.fqapp.fqapp.SpeechTempoProcessor { *; }
+
 # --- Flutter embedding ---------------------------------------------------
 # The embedding is reached from the generated registrant and from native code
 # in libflutter.so; keep it whole, as the Flutter release guidance advises.
@@ -47,6 +50,15 @@
 -keep class io.flutter.plugins.** { *; }
 -keep class io.flutter.util.** { *; }
 -keep class io.flutter.view.** { *; }
+
+# shared_preferences and package:jni resolve Kotlin coroutine types by name.
+-keep interface kotlin.coroutines.Continuation { *; }
+-keep class kotlin.coroutines.intrinsics.CoroutineSingletons { *; }
+-keep class kotlin.coroutines.intrinsics.IntrinsicsKt* { *; }
+-keep class kotlin.Result { *; }
+-keep class kotlin.Result$Failure { *; }
+-keep class kotlin.Unit { *; }
+-keep class kotlin.jvm.internal.DefaultConstructorMarker { *; }
 
 # --- optional Play Core integration -------------------------------------
 # Flutter's PlayStoreDeferredComponentManager references the Play Core split
@@ -61,4 +73,8 @@
 # Signature/annotations are needed by reflection in the AndroidX and Media3
 # stack; EnclosingMethod/InnerClasses keep Kotlin lambdas and nested types
 # consistent in crash reports.
--keepattributes Signature, InnerClasses, EnclosingMethod, *Annotation*
+-keepattributes Signature, InnerClasses, EnclosingMethod, *Annotation*, SourceFile, LineNumberTable
+
+# The SMB sync connection uses NTLM on Android. SMBJ also carries an optional
+# desktop GSS/Kerberos authenticator, whose JDK classes are unavailable here.
+-dontwarn org.ietf.jgss.**

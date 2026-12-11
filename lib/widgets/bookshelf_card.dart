@@ -1,14 +1,10 @@
-import '../services/ios_managed_paths.dart';
-import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter_svg/flutter_svg.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models/media_item.dart';
-import '../services/poster_cache.dart';
 import 'home/home_design.dart';
+import 'shelf/shelf_cover_image.dart';
 import 'shelf/shelf_design.dart';
 
 // ---------------------------------------------------------------------------
@@ -48,11 +44,12 @@ class _ShelfCover extends StatelessWidget {
             borderRadius: BorderRadius.circular(radius),
             child: ColoredBox(
               color: palette.soft,
-              child: _ShelfCoverImage(
+              child: ShelfCoverImage(
                 item: item,
                 fallback: fallback,
                 width: width,
                 height: height,
+                decodeWidth: math.max(1, (width * 3).round()),
               ),
             ),
           ),
@@ -79,8 +76,8 @@ class _ShelfCover extends StatelessWidget {
 
 /// 右上角进度角标：accent 渐变小胶囊，贴边内嵌 4dp。
 ///
-/// 官方角标文案是「更新」；本地没有章节版本数据可以判定更新，因此角标里放
-/// 真实的阅读进度百分比。白字是品牌渐变上的固定前景，允许硬编码。
+/// 角标显示调用方检测到的「更新」或阅读进度。
+/// 白字是品牌渐变上的固定前景，允许硬编码。
 class _ProgressBadge extends StatelessWidget {
   final String text;
 
@@ -145,85 +142,6 @@ class _SelectionBox extends StatelessWidget {
       ),
     );
   }
-}
-
-class _ShelfCoverImage extends StatelessWidget {
-  final MediaItem item;
-  final Widget fallback;
-  final double width;
-  final double height;
-
-  const _ShelfCoverImage({
-    required this.item,
-    required this.fallback,
-    required this.width,
-    required this.height,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final value = item.cover.trim();
-    if (value.isEmpty) return fallback;
-    final decodeWidth = math.max(1, (width * 3).round());
-    if (_isRemoteCover(value)) {
-      return CachedNetworkImage(
-        cacheManager: PosterCache.instance,
-        imageUrl: value,
-        fit: BoxFit.cover,
-        memCacheWidth: decodeWidth,
-        fadeInDuration: const Duration(milliseconds: 150),
-        placeholder: (_, _) => fallback,
-        errorWidget: (_, _, _) => fallback,
-      );
-    }
-    final file = bookshelfLocalCoverFile(value, expectedBookId: item.id);
-    if (file == null) return fallback;
-    if (file.path.toLowerCase().endsWith('.svg')) {
-      return SvgPicture.file(
-        file,
-        fit: BoxFit.cover,
-        placeholderBuilder: (_) => fallback,
-      );
-    }
-    return Image.file(
-      file,
-      fit: BoxFit.cover,
-      cacheWidth: decodeWidth,
-      gaplessPlayback: true,
-      errorBuilder: (_, _, _) => fallback,
-    );
-  }
-}
-
-bool _isRemoteCover(String value) {
-  final lower = value.toLowerCase();
-  return lower.startsWith('http://') || lower.startsWith('https://');
-}
-
-@visibleForTesting
-File? bookshelfLocalCoverFile(
-  String value, {
-  required String expectedBookId,
-  IosManagedPaths? managedPaths,
-}) {
-  final paths = managedPaths ?? IosManagedPaths.instance;
-  if (paths.enabled) {
-    if (!RegExp(r'^local_[0-9]+_[a-f0-9]+$').hasMatch(expectedBookId)) {
-      return null;
-    }
-    final path = paths.resolve(
-      value,
-      IosManagedFile.bookCover,
-      requireFile: true,
-    );
-    if (path == null || path.isEmpty) return null;
-    final file = File(path);
-    return file.parent.path.split('/').last == expectedBookId ? file : null;
-  }
-  final path = value.toLowerCase().startsWith('file://')
-      ? Uri.tryParse(value)?.toFilePath() ?? ''
-      : value;
-  return path.isEmpty ? null : File(path);
 }
 
 class _DefaultCover extends StatelessWidget {

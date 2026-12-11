@@ -1,10 +1,22 @@
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:fqapp/models/book_comment.dart';
+import 'package:fqapp/models/comment_image.dart';
 
 /// Mirrors a live `/api/v1/books/{id}/comments` response: entries carry `text`
 /// and a 0-10 integer `score`, while the page counters sit next to the list.
 void main() {
+  test('avatar HTTPS upgrade preserves signed path and query', () {
+    const raw = 'http://p3-reading-sign.fqnovelpic.com/a~x.heic?sig=a%2Fb&x=1';
+    expect(parseCommentAvatarUrl(raw), 'https${raw.substring(4)}');
+    expect(
+      parseCommentAvatarUrl('https://cdn.example/avatar.jpg'),
+      'https://cdn.example/avatar.jpg',
+    );
+    for (final invalid in [null, '', ' ', 'file:///avatar', 'not a URL']) {
+      expect(parseCommentAvatarUrl(invalid), isEmpty);
+    }
+  });
   Map<String, dynamic> payload({Map<String, dynamic>? overrides}) => {
     'data': {
       'comment_cnt': 6530,
@@ -23,6 +35,7 @@ void main() {
           'create_timestamp': 1756000000,
           'user_info': {
             'user_name': '惟有春来报',
+            'user_id': 'review-author',
             'user_avatar': 'https://example.test/a.jpg',
             'is_author': false,
           },
@@ -69,6 +82,7 @@ void main() {
     expect(first.id, '7604874818993046297');
     expect(first.text, '作为一本甜文，实属上品。');
     expect(first.userName, '惟有春来报');
+    expect(first.userId, 'review-author');
     expect(first.userAvatar, 'https://example.test/a.jpg');
     expect(first.diggCount, 65);
     expect(first.replyCount, 4);
@@ -181,12 +195,14 @@ void main() {
           {
             'comment': {
               'comment_id': '7673571582642570046',
+              'group_id': '7673571582642570045',
               'common': {
                 'comment_type': 0,
                 'content': {'text': text, 'image_data_list': images},
                 'create_timestamp': 1786646180,
                 'user_info': {
                   'base_info': {
+                    'user_id': '321516697821774',
                     'user_name': '星空、℡',
                     'user_avatar': 'https://example.test/u.heic',
                   },
@@ -274,6 +290,8 @@ void main() {
       final comment = page.comments.single;
       expect(comment.text, '只为了自己');
       expect(comment.userName, '星空、℡');
+      expect(comment.userId, '321516697821774');
+      expect(comment.groupId, '7673571582642570045');
       expect(comment.createdAt, isNotNull);
       // The counters live inside `comment`; reading a sibling `stat` reported
       // zero likes for every paragraph comment.
@@ -334,6 +352,67 @@ void main() {
       });
       expect(page.comments, hasLength(1));
       expect(page.comments.single.text, '保留');
+    });
+  });
+
+  group('作者赞过', () {
+    test('书评读扁平字段 has_author_digg', () {
+      final page = BookCommentPage.fromPayload({
+        'data': {
+          'comment_cnt': 2,
+          'comment': [
+            {
+              'comment_id': '1',
+              'text': 'a',
+              'has_author_digg': true,
+              'user_info': {'user_name': 'x'},
+            },
+            {
+              'comment_id': '2',
+              'text': 'b',
+              'user_info': {'user_name': 'y'},
+            },
+          ],
+        },
+      });
+      expect(page.comments[0].authorLiked, isTrue);
+      expect(page.comments[1].authorLiked, isFalse);
+    });
+
+    test('段评读 user_action.author_digg_time', () {
+      final page = parseParagraphComments({
+        'code': 0,
+        'data': {
+          'data_list': [
+            {
+              'comment': {
+                'comment_id': '1',
+                'common': {
+                  'content': {'text': 'a'},
+                  'user_info': {
+                    'base_info': {'user_name': 'x'},
+                  },
+                },
+                'user_action': {'author_digg_time': 1775652040},
+              },
+            },
+            {
+              'comment': {
+                'comment_id': '2',
+                'common': {
+                  'content': {'text': 'b'},
+                  'user_info': {
+                    'base_info': {'user_name': 'y'},
+                  },
+                },
+                'user_action': {'author_digg_time': 0},
+              },
+            },
+          ],
+        },
+      });
+      expect(page.comments[0].authorLiked, isTrue);
+      expect(page.comments[1].authorLiked, isFalse);
     });
   });
 }

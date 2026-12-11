@@ -156,6 +156,26 @@ void main() {
     expect(await current.length(), lessThan(60));
   });
 
+  test('FileLogWriter 按 UTF-8 字节数轮换，中文日志不拖到三倍上限', () async {
+    final dir = await Directory.systemTemp.createTemp('fqapp-log-utf8-');
+    addTearDown(() {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+
+    // 每行 27 个 UTF-8 字节 + 换行；按 UTF-16 码元（11+1）计数时当前文件
+    // 会长到 140 字节才轮换。
+    final writer = FileLogWriter(dir, maxBytes: 60, maxBackups: 1);
+    await writer.open();
+    for (var i = 0; i < 15; i++) {
+      await writer.append('中文日志-$i-中文中文');
+    }
+    await writer.close();
+
+    final current = File('${dir.path}/app.log');
+    expect(await current.length(), lessThanOrEqualTo(60));
+    expect(File('${dir.path}/app.log.1').existsSync(), isTrue);
+  });
+
   test('api 日志只含路由模板：不含主机、query 与数值 id', () async {
     AppLog.instance.install();
     final client = ApiClient(
@@ -318,6 +338,47 @@ void main() {
     expect(entries.first.message, contains('第二行（栈）'));
     expect(entries.last.level, LogLevel.info);
     expect(entries.last.message, '第二条');
+  });
+
+  test('并发开启持久化只写一次，并通知已挂载的日志查看者', () async {
+    final dir = await Directory.systemTemp.createTemp('fqapp-log-concurrent-');
+    cleanupDir(dir);
+    await File(
+      '${dir.path}/app.log',
+    ).writeAsString('[I] 2026-10-02T10:00:00.000 boot: retained-history\n');
+    AppLog.i('boot', 'before-start');
+    final beforeRevision = AppLog.instance.revision.value;
+    final first = AppLog.instance.startPersistence(directory: dir);
+    final second = AppLog.instance.startPersistence(directory: dir);
+    AppLog.i('boot', 'during-start');
+    await Future.wait([first, second]);
+    await AppLog.instance.flush();
+    final content = await File('${dir.path}/app.log').readAsString();
+    for (final text in ['retained-history', 'before-start', 'during-start']) {
+      expect(text.allMatches(content), hasLength(1));
+      expect(
+        AppLog.instance.entries.map((entry) => entry.message),
+        contains(text),
+      );
+    }
+    expect(AppLog.instance.revision.value, beforeRevision + 2);
+  });
+
+  test('回读历史在显示和导出前脱敏，但不改写已有日志文件', () async {
+    final dir = await Directory.systemTemp.createTemp('fqapp-log-redacted-');
+    cleanupDir(dir);
+    const original =
+        '[I] 2026-10-02T10:00:00.000 core: '
+        'token=synthetic-old-value\n';
+    final file = File('${dir.path}/app.log');
+    await file.writeAsString(original);
+    await AppLog.instance.startPersistence(directory: dir);
+    expect(AppLog.instance.entries.single.message, 'token=<redacted>');
+    expect(
+      AppLog.instance.exportText(),
+      isNot(contains('synthetic-old-value')),
+    );
+    expect(await file.readAsString(), original);
   });
 
   test('clear 同时清掉回读历史与本次会话缓冲', () async {

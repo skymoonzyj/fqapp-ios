@@ -1,5 +1,6 @@
-# Uncomment this line to define a global platform for your project
-platform :ios, '16.0'
+# 与 Runner target 的 IPHONEOS_DEPLOYMENT_TARGET 保持一致，省掉 CocoaPods 的
+# 「platform not specified」告警。
+platform :ios, '15.0'
 
 # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
@@ -29,7 +30,6 @@ flutter_ios_podfile_setup
 
 target 'Runner' do
   use_frameworks!
-  pod 'fqapi_core', :path => '.'
 
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
   target 'RunnerTests' do
@@ -40,10 +40,5 @@ end
 post_install do |installer|
   installer.pods_project.targets.each do |target|
     flutter_additional_ios_build_settings(target)
-    # Xcode 27 rejects legacy Pod/resource-bundle minima below its supported
-    # range. The whole app supports iOS 16, including every embedded target.
-    target.build_configurations.each do |config|
-      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '16.0'
-    end
   end
 end

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -23,10 +23,10 @@ void main() {
       );
       // TTS text: '第一句。第二句。\n第三句。' — title stripped.
       // Layout: title block [0,3), separator, body starts at 4.
-      expect(
-        narrationLayoutRange(layout, (start: 0, end: 4)),
-        (start: 4, end: 8),
-      );
+      expect(narrationLayoutRange(layout, (start: 0, end: 4)), (
+        start: 4,
+        end: 8,
+      ));
     });
 
     test('range spanning the paragraph separator covers both blocks', () {
@@ -38,10 +38,10 @@ void main() {
         ],
       );
       // TTS [5, 11): '二句。\n第三' — crosses the '\n' at TTS offset 8.
-      expect(
-        narrationLayoutRange(layout, (start: 5, end: 11)),
-        (start: 9, end: 15),
-      );
+      expect(narrationLayoutRange(layout, (start: 5, end: 11)), (
+        start: 9,
+        end: 15,
+      ));
     });
 
     test('separator-only range maps to nothing', () {
@@ -67,14 +67,14 @@ void main() {
       );
       // Layout: title [0,3), '\n', image placeholder [4,5), '\n', body at 6.
       // TTS: '第一句。第二句。\n第三句。' — the image is invisible to TTS.
-      expect(
-        narrationLayoutRange(layout, (start: 0, end: 4)),
-        (start: 6, end: 10),
-      );
-      expect(
-        narrationLayoutRange(layout, (start: 9, end: 12)),
-        (start: 15, end: 18),
-      );
+      expect(narrationLayoutRange(layout, (start: 0, end: 4)), (
+        start: 6,
+        end: 10,
+      ));
+      expect(narrationLayoutRange(layout, (start: 9, end: 12)), (
+        start: 15,
+        end: 18,
+      ));
     });
 
     test('empty title contributes no offset', () {
@@ -82,10 +82,10 @@ void main() {
         title: '',
         blocks: [const ChapterParagraph('第一句。', paraIndex: 0)],
       );
-      expect(
-        narrationLayoutRange(layout, (start: 0, end: 4)),
-        (start: 0, end: 4),
-      );
+      expect(narrationLayoutRange(layout, (start: 0, end: 4)), (
+        start: 0,
+        end: 4,
+      ));
     });
 
     test('out-of-range TTS range maps to nothing', () {
@@ -103,9 +103,7 @@ void main() {
     ) async {
       final layout = _layout(
         title: '第一章',
-        blocks: [
-          const ChapterParagraph('第一句。第二句。第三句。', paraIndex: 0),
-        ],
+        blocks: [const ChapterParagraph('第一句。第二句。第三句。', paraIndex: 0)],
       );
       final block = layout.blocks[1];
       final scope = ReaderSelectionScope(
@@ -190,6 +188,56 @@ void main() {
           .where((p) => p.narrationRange != null)
           .toList();
       expect(painters, isNotEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('ReaderPagedView follow anchor', () {
+    testWidgets('followOffset lands on the page holding the offset', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(400, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      // Long enough to span several pages, so a proportional jump and an
+      // offset-based jump cannot land on the same page by accident.
+      final layout = _layout(
+        title: '第一章',
+        blocks: [
+          ChapterParagraph(
+            List.filled(120, '第一句。第二句。第三句。').join(),
+            paraIndex: 0,
+          ),
+        ],
+      );
+      final key = GlobalKey<ReaderPagedViewState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ReaderPagedView(
+              key: key,
+              layout: layout,
+              pageIndex: 0,
+              hasPreviousChapter: false,
+              hasNextChapter: false,
+              onPageChanged: (_) {},
+              onBoundary: (_) async {},
+              onDragStart: () {},
+              turnStyle: ReaderPageTurnStyle.none,
+              backgroundColor: Colors.white,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final pages = layout.pages.length;
+      expect(pages, greaterThan(2));
+      final offset = layout.pages[pages - 1].start;
+      expect(key.currentState!.currentPage, 0);
+      key.currentState!.followOffset(offset);
+      await tester.pump();
+      await tester.pump();
+      expect(layout.pageForOffset(offset), pages - 1);
+      expect(key.currentState!.currentPage, pages - 1);
       expect(tester.takeException(), isNull);
     });
   });
