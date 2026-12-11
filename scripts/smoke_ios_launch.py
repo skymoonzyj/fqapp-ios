@@ -41,7 +41,9 @@ bundle = info["CFBundleIdentifier"]
 available = json.loads(run("list-devices", "xcrun", "simctl", "list", "devices", "available", "--json"))
 iphones = [device for runtime, devices in available["devices"].items()
            if ".iOS-" in runtime for device in devices
-           if device.get("isAvailable") and device["name"].startswith("iPhone")]
+           if device.get("isAvailable") and device.get("deviceTypeIdentifier", "").startswith(
+               "com.apple.CoreSimulator.SimDeviceType.iPhone"
+           )]
 if not iphones:
     raise SystemExit("No existing iPhone simulator is available")
 if requested:
