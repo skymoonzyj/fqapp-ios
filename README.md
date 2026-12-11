@@ -139,31 +139,6 @@ prepend:
 
 </details>
 
-## 参与与支持
-
-使用中遇到问题，或有想要的功能，欢迎[提交反馈](https://github.com/ch6vip/novel-sound/issues)。想一起改进项目，可以查看[贡献指南](CONTRIBUTING.md)和[开发文档](DEVELOPMENT.md)。
-
-### 🤝 QQ 交流群
-
-欢迎加入 **什锦铺** 交流群，分享使用心得、交流问题。用 QQ 扫码，或搜索群号 **726870896** 加入。
-
-<p align="center">
-  <a href=".github/qq-group.jpg">
-    <img src=".github/qq-group.jpg" width="320" alt="QQ 交流群：什锦铺，群号 726870896">
-  </a>
-</p>
-
-### ❤️ 赞助
-
-如果什锦铺让你的阅读和追剧更方便，欢迎点个 [⭐ Star](https://github.com/ch6vip/novel-sound/stargazers)。也可以通过[爱发电](https://afdian.com/a/ch6vip)、微信或支付宝请作者喝杯咖啡，支持后续更新。
-
-<p align="center">
-  <a href=".github/wechat.png">
-    <img src=".github/wechat.png" width="640" alt="赞助什锦铺：微信支付和支付宝收款码">
-  </a>
-</p>
-
-点击图片可查看原图，方便扫码。
 
 ## 👥 贡献者
 
