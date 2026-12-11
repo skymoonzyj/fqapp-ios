@@ -140,24 +140,6 @@ prepend:
 </details>
 
 
-## 👥 贡献者
-
-感谢每一位参与改进什锦铺的朋友。
-
-<a href="https://github.com/ch6vip/novel-sound/graphs/contributors">
-  <img src=".github/contributors.svg" alt="贡献者">
-</a>
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=ch6vip%2Fnovel-sound&type=date&legend=top-left">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=ch6vip%2Fnovel-sound&type=date&theme=dark&legend=top-left">
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=ch6vip%2Fnovel-sound&type=date&legend=top-left">
-    <img src="https://api.star-history.com/chart?repos=ch6vip%2Fnovel-sound&type=date&legend=top-left" alt="什锦铺 Star History">
-  </picture>
-</a>
-
 ## 致谢与许可
 
 感谢 [Wenku8 界面项目](assets/licenses/wenku8/PORTING.md)与 [LINUX DO](https://linux.do/) 社区。
